@@ -472,4 +472,11 @@ if [ -f hypercloud-reservation-retry.patch ]; then
   git apply --whitespace=nowarn hypercloud-reservation-retry.patch
   echo "Reservation, retry, PKCE, and transfer-policy hardening applied"
 fi
+
+# Show accurate upload queue counts, measured transfer estimates, and finalization state.
+if [ -f hypercloud-upload-status.patch ]; then
+  git apply --check --whitespace=nowarn hypercloud-upload-status.patch
+  git apply --whitespace=nowarn hypercloud-upload-status.patch
+  echo "Upload counts, measured ETA, and finalization status applied"
+fi
       
