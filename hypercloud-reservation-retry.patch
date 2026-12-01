@@ -1947,7 +1947,7 @@ index f9a06cc..4a4a032 100644
  const MAX_PERSISTED_FILE_SIZE = 512 * 1024 * 1024;
  const persistUploadTask = async (task: PersistedUpload) => {
    if (task.file.size > MAX_PERSISTED_FILE_SIZE) return;
-@@ -29,14 +31,23 @@ const CONTROL_REQUEST_TIMEOUT_MS = 60 * 1000;
+@@ -29,14 +31,24 @@ const CONTROL_REQUEST_TIMEOUT_MS = 60 * 1000;
  const PROGRESS_INTERVAL = 180;
  const DIRECT_CHUNK_SIZE = 32 * 1024 * 1024;
  
@@ -1964,7 +1964,9 @@ index f9a06cc..4a4a032 100644
      catch (e: any) {
        if (signal?.aborted) throw e;
        const status = e?.response?.status;
-       if (i >= times || (status && status < 500 && status !== 429 && status !== 408)) throw e;
++      const retryableConflict = status === 409 && e?.response?.data?.error === "DIRECT_UPLOAD_NOT_READY";
+-      if (i >= times || (status && status < 500 && status !== 429 && status !== 408)) throw e;
++      if (i >= (retryableConflict ? 8 : times) || (status && status < 500 && status !== 429 && status !== 408 && !retryableConflict)) throw e;
 -      await sleep(1000 * 2 ** i, signal);
 +      const delay = retryDelayMs(e, i);
 +      await onRetry?.(e, delay);
