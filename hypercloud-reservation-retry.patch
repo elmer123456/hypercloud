@@ -1,0 +1,2317 @@
+diff --git a/backend/package.json b/backend/package.json
+index 2c90fe6..ffa84fb 100644
+--- a/backend/package.json
++++ b/backend/package.json
+@@ -9,6 +9,7 @@
+     "build": "tsc -p tsconfig.json",
+     "start": "node dist/app.js",
+     "typecheck": "tsc --noEmit",
++    "test": "tsx --test tests/*.test.ts",
+     "prisma:generate": "prisma generate --schema src/prisma/schema.prisma",
+     "prisma:migrate": "prisma migrate dev --schema src/prisma/schema.prisma",
+     "prisma:deploy": "prisma migrate deploy --schema src/prisma/schema.prisma"
+diff --git a/backend/src/controllers/clouds.ts b/backend/src/controllers/clouds.ts
+index 54df1be..e55c662 100644
+--- a/backend/src/controllers/clouds.ts
++++ b/backend/src/controllers/clouds.ts
+@@ -1,4 +1,4 @@
+-import {Router} from 'express';import jwt from 'jsonwebtoken';import {z} from 'zod';import {env} from '../config.js';import {prisma,syncQueue} from '../lib.js';import {encryptToken} from '../crypto.js';import {accountManager} from '../services/accountManager.js';import {googleAuthUrl,googleExchange} from '../services/providers/gdrive.js';import {pcloudLogin,pcloudOAuthUrl,pcloudOAuthExchange} from '../services/providers/pcloud.js';import {megaLogin} from '../services/providers/mega.js';import {driverFor} from '../services/providers/index.js';
++import {Router} from 'express';import jwt from 'jsonwebtoken';import {z} from 'zod';import {env} from '../config.js';import {prisma,syncQueue} from '../lib.js';import {decryptToken,encryptToken} from '../crypto.js';import {accountManager} from '../services/accountManager.js';import {createPkcePair} from '../services/oauthPkce.js';import {googleAuthUrl,googleExchange} from '../services/providers/gdrive.js';import {pcloudLogin,pcloudOAuthUrl,pcloudOAuthExchange} from '../services/providers/pcloud.js';import {megaLogin} from '../services/providers/mega.js';import {driverFor} from '../services/providers/index.js';
+ import {AccountLimitReached,upsertConnectedAccount} from '../services/accountLimits.js';
+ /** Conexión de nubes: Google Drive (OAuth), pCloud y MEGA (correo + contraseña). */
+ export const cloudsRouter=Router();export const cloudsPublicRouter=Router();
+@@ -12,10 +12,10 @@ async function upsertAccount(userId:string,provider:string,email:string,name:str
+  try{const q=await driverFor(a).quota();await accountManager.applyQuota(a.id,q.totalSpace,q.usedSpace);}catch(e:any){console.error('quota',provider,e?.message);}
+  await syncQueue.add('account-sync',{accountId:a.id},{jobId:`connect-${a.id}-${Math.floor(Date.now()/60000)}`,attempts:5,backoff:{type:'exponential',delay:5000},removeOnComplete:{age:3600},removeOnFail:{age:86400}});return{id:a.id,updated:result.updated};}
+ cloudsRouter.post('/google/start',async(req,res)=>{if(!googleReady())return res.status(503).json({error:'GOOGLE_NOT_CONFIGURED',message:'Google Drive aún no está configurado en el servidor'});const name=z.string().trim().max(60).optional().parse(req.body?.name)||'';
+- const state=jwt.sign({n:name,p:'gdrive'},env.JWT_SECRET+':oauth-state',{subject:req.userId!,expiresIn:'15m'});res.json({url:googleAuthUrl(state)});});
++ const pkce=createPkcePair();const state=jwt.sign({n:name,p:'gdrive',v:encryptToken(JSON.stringify({verifier:pkce.verifier}))},env.JWT_SECRET+':oauth-state',{subject:req.userId!,expiresIn:'15m'});res.json({url:googleAuthUrl(state,pkce.challenge)});});
+ cloudsPublicRouter.get('/google/callback',async(req,res)=>{const back=(q:string)=>res.redirect(`${env.FRONTEND_URL.replace(/\/$/,'')}/?cloud=${q}`);
+- try{if(req.query.error)return back(`error&reason=${encodeURIComponent(String(req.query.error))}`);const st=jwt.verify(String(req.query.state||''),env.JWT_SECRET+':oauth-state') as {sub:string;n?:string;p:string};if(st.p!=='gdrive')throw new Error('BAD_STATE');
+-  const t=await googleExchange(String(req.query.code||''));if(!t.refresh_token)return back('error&reason=no_refresh_token');
++ try{if(req.query.error)return back(`error&reason=${encodeURIComponent(String(req.query.error))}`);const st=jwt.verify(String(req.query.state||''),env.JWT_SECRET+':oauth-state') as {sub:string;n?:string;p:string;v?:string};if(st.p!=='gdrive')throw new Error('BAD_STATE');
++  const verifier=st.v?JSON.parse(decryptToken(st.v)).verifier as string:undefined;const t=await googleExchange(String(req.query.code||''),verifier);if(!t.refresh_token)return back('error&reason=no_refresh_token');
+   if(!await prisma.user.findUnique({where:{id:st.sub}}))return back('error&reason=user');
+   const r=await upsertAccount(st.sub,'GDRIVE',t.email,st.n||`Drive ${t.email.split('@')[0]}`,encryptToken(JSON.stringify({refresh_token:t.refresh_token,email:t.email})));return back(`gdrive&ok=1${r.updated?'&updated=1':''}`);}
+  catch(e:any){if(e instanceof AccountLimitReached)return back('error&reason=account_limit');console.error('google callback',e?.response?.data||e?.message);return back('error&reason=google');}});
+diff --git a/backend/src/controllers/uploads.ts b/backend/src/controllers/uploads.ts
+index 17a22da..798b2c0 100644
+--- a/backend/src/controllers/uploads.ts
++++ b/backend/src/controllers/uploads.ts
+@@ -1,99 +1,1043 @@
+-import {Router,raw} from 'express';import crypto from 'node:crypto';import {z} from 'zod';import {prisma,jsonBigInt} from '../lib.js';import {isCapacityError,DrimeFile} from '../services/drimeClient.js';import {driverById} from '../services/providers/index.js';import {accountManager,NoSpaceError,reservedOf} from '../services/accountManager.js';import {ensureFolder,cleanPath,joinPath,saveEntry} from '../services/folders.js';import {contentUrl} from '../services/streamLinks.js';
+-import {detectType} from '../workers/syncAccount.js';import {isAccountWithinPlan} from '../services/accountLimits.js';import {deleteVirtualStorage,encodeVirtualStorage,INTERNAL_PART_PREFIX,VirtualStorageManifest} from '../services/virtualStorage.js';
+-export const uploadsRouter=Router();
+-const SIMPLE=5*1024*1024,PART=8*1024*1024,SHARD_SIZE=1024*1024*1024,SHARDING_THRESHOLD=SHARD_SIZE,MAX_PARTS=250000,MAX_SHARDS=512;
+-type StorageShard={accountId:string;accountName:string;offset:number;size:number;name:string;state:any;parts:Map<number,string>;remote?:DrimeFile};
+-type Session={id:string;userId:string;accountId:string;accountName:string;name:string;mime:string;size:number;path:string;parentId:string|null;mode:'simple'|'multipart'|'direct'|'sharded';state?:any;parts:Map<number,string>;shards?:StorageShard[];created:number;batch?:string;fixed?:boolean;simpleInProgress?:boolean;completing?:boolean};
+-const sessions=new Map<string,Session>();const completedUploads=new Map<string,{userId:string;at:number}>();const batches=new Map<string,{accountId:string;at:number}>();
+-setInterval(()=>{const old=Date.now()-6*3600000;for(const [k,s] of sessions)if(s.created<old)void discardSession(s);for(const [k,b] of batches)if(b.at<old)batches.delete(k);for(const [k,c] of completedUploads)if(c.at<old)completedUploads.delete(k);},600000).unref();
+-const clientFor=async(accountId:string)=>{const {a,driver}=await driverById(accountId);return {a,client:driver};};
+-const withUrl=(req:any,f:any)=>{const u=contentUrl(req,f);return{...f,...(String(f.downloadUrl||'').startsWith('hcparts:v1:')?{downloadUrl:null}:{}),contentUrl:u,downloadLink:u+'?download=1',isFolder:f.mimeType==='folder'};};
+-const releaseReservations=(s:Session)=>{if(s.shards?.length){for(const shard of s.shards)accountManager.release(shard.accountId,BigInt(shard.size));}else accountManager.release(s.accountId,BigInt(s.size));};
+-async function discardSession(s:Session){sessions.delete(s.id);releaseReservations(s);if(s.shards?.length){for(const shard of s.shards){try{const {client}=await clientFor(shard.accountId);await client.abort(shard.state);}catch{}if(shard.remote)try{const {client}=await clientFor(shard.accountId);await client.remove(shard.remote.id,false,true);}catch(e:any){console.warn('multipart cleanup',shard.accountId,e?.message||e);}}}else if(s.mode==='multipart'||s.mode==='direct'){try{const {client}=await clientFor(s.accountId);await client.abort(s.state);}catch{}}}
+-async function shardPlan(userId:string,size:number,path:string,batch?:string,excluded:string[]=[]){
+- const [user,accounts]=await Promise.all([prisma.user.findUnique({where:{id:userId},select:{uploadThreshold:true,uploadStrategy:true}}),prisma.drimeAccount.findMany({where:{userId,isActive:true,allowUploads:true,isBlocked:false,id:{notIn:excluded}},orderBy:{createdAt:'asc'}})]);
+- const threshold=BigInt(user?.uploadThreshold??95),preferred:string[]=[];const b=batch&&batches.get(batch);if(b)preferred.push(b.accountId);
+- if(path!=='/'){const segs=path.split('/').filter(Boolean);const parent=segs.length>1?'/'+segs.slice(0,-1).join('/'):'/';const owners=await prisma.file.findMany({where:{account:{userId},mimeType:'folder',folderPath:parent,fileName:segs[segs.length-1]},select:{accountId:true}});preferred.push(...owners.map(o=>o.accountId));}
+- const eligible=[] as {a:typeof accounts[number];free:bigint}[];
+- for(const a of accounts){if(!await isAccountWithinPlan(userId,a.id)||a.totalSpace<=0n)continue;const limit=a.totalSpace*threshold/100n;const free=limit-a.usedSpace-reservedOf(a.id);if(free>0n)eligible.push({a,free});}
+- const priority=new Map(preferred.map((id,i)=>[id,i]));
+- if(user?.uploadStrategy==='balance')eligible.sort((x,y)=>Number(y.free-x.free));else eligible.sort((x,y)=>(priority.get(x.a.id)??9999)-(priority.get(y.a.id)??9999));
+- let remaining=BigInt(size),offset=0;const plan:{accountId:string;accountName:string;offset:number;size:number}[]=[];
+- for(const {a,free:available} of eligible){let free=available;while(free>0n&&remaining>0n&&plan.length<MAX_SHARDS){const cap=[free,remaining,BigInt(SHARD_SIZE)].reduce((x,y)=>x<y?x:y);const amount=remaining<=cap?cap:(cap/BigInt(PART))*BigInt(PART);if(amount<=0n)break;plan.push({accountId:a.id,accountName:a.name,offset,size:Number(amount)});offset+=Number(amount);remaining-=amount;free-=amount;}}
+- return{plan,remaining:Number(remaining),capacity:Number(BigInt(size)-remaining)};
++import { Router, raw } from "express";
++import crypto from "node:crypto";
++import { z } from "zod";
++import { prisma, jsonBigInt } from "../lib.js";
++import { isCapacityError, DrimeFile } from "../services/drimeClient.js";
++import { driverById } from "../services/providers/index.js";
++import {
++  accountManager,
++  NoSpaceError,
++  reservedOf,
++} from "../services/accountManager.js";
++import { selectUploadMode } from "../services/providerTransferPolicy.js";
++import {
++  ensureFolder,
++  cleanPath,
++  joinPath,
++  saveEntry,
++} from "../services/folders.js";
++import { contentUrl } from "../services/streamLinks.js";
++import { detectType } from "../workers/syncAccount.js";
++import { isAccountWithinPlan } from "../services/accountLimits.js";
++import {
++  deleteVirtualStorage,
++  encodeVirtualStorage,
++  INTERNAL_PART_PREFIX,
++  VirtualStorageManifest,
++} from "../services/virtualStorage.js";
++export const uploadsRouter = Router();
++const SIMPLE = 5 * 1024 * 1024,
++  PART = 8 * 1024 * 1024,
++  SHARD_SIZE = 1024 * 1024 * 1024,
++  SHARDING_THRESHOLD = SHARD_SIZE,
++  MAX_PARTS = 250000,
++  MAX_SHARDS = 512;
++type StorageShard = {
++  reservationId: string;
++  accountId: string;
++  accountName: string;
++  offset: number;
++  size: number;
++  name: string;
++  state: any;
++  parts: Map<number, string>;
++  remote?: DrimeFile;
++};
++type Session = {
++  id: string;
++  reservationId: string;
++  userId: string;
++  accountId: string;
++  accountName: string;
++  name: string;
++  mime: string;
++  size: number;
++  path: string;
++  parentId: string | null;
++  mode: "simple" | "multipart" | "direct" | "sharded";
++  state?: any;
++  parts: Map<number, string>;
++  shards?: StorageShard[];
++  created: number;
++  batch?: string;
++  fixed?: boolean;
++  simpleInProgress?: boolean;
++  completing?: boolean;
++  discarded?: boolean;
++  remoteResult?: DrimeFile;
++};
++const sessions = new Map<string, Session>();
++const completedUploads = new Map<string, { userId: string; at: number }>();
++const batches = new Map<string, { accountId: string; at: number }>();
++setInterval(() => {
++  const old = Date.now() - 6 * 60 * 60 * 1000;
++  const completedBefore = Date.now() - 7 * 24 * 60 * 60 * 1000;
++  for (const [k, s] of sessions) if (s.created < old) void discardSession(s);
++  for (const [k, b] of batches) if (b.at < old) batches.delete(k);
++  for (const [k, c] of completedUploads)
++    if (c.at < completedBefore) completedUploads.delete(k);
++}, 600000).unref();
++const clientFor = async (accountId: string) => {
++  const { a, driver } = await driverById(accountId);
++  return { a, client: driver };
++};
++const withUrl = (req: any, f: any) => {
++  const u = contentUrl(req, f);
++  return {
++    ...f,
++    ...(String(f.downloadUrl || "").startsWith("hcparts:v1:")
++      ? { downloadUrl: null }
++      : {}),
++    contentUrl: u,
++    downloadLink: u + "?download=1",
++    isFolder: f.mimeType === "folder",
++  };
++};
++const releaseReservations = (s: Session) => {
++  if (s.shards?.length) {
++    for (const shard of s.shards) accountManager.release(shard.reservationId);
++  } else accountManager.release(s.reservationId);
++};
++const renewReservations = (s: Session) => {
++  if (s.shards?.length) {
++    return s.shards.every((shard) => accountManager.renew(shard.reservationId));
++  }
++  return accountManager.renew(s.reservationId);
++};
++async function discardSession(s: Session) {
++  if (s.discarded) return;
++  s.discarded = true;
++  sessions.delete(s.id);
++  releaseReservations(s);
++  if (s.shards?.length) {
++    for (const shard of s.shards) {
++      try {
++        const { client } = await clientFor(shard.accountId);
++        await client.abort(shard.state);
++      } catch {}
++      if (shard.remote)
++        try {
++          const { client } = await clientFor(shard.accountId);
++          await client.remove(shard.remote.id, false, true);
++        } catch (e: any) {
++          console.warn("multipart cleanup", shard.accountId, e?.message || e);
++        }
++    }
++  } else if (s.mode === "multipart" || s.mode === "direct") {
++    try {
++      const { client } = await clientFor(s.accountId);
++      await client.abort(s.state);
++    } catch {}
++  }
+ }
+-async function createShardedSession(userId:string,name:string,mime:string,size:number,path:string,batch?:string,excluded:string[]=[]){
+- const {plan,remaining,capacity}=await shardPlan(userId,size,path,batch,excluded);
+- if(remaining>0||plan.length<2)return{session:null,remaining,capacity};
+- const id=crypto.randomUUID(),shards:StorageShard[]=[];
+- for(const p of plan)accountManager.reserve(p.accountId,BigInt(p.size));
+- try{
+-  const {client:folderClient}=await clientFor(plan[0].accountId);const parentId=await ensureFolder(plan[0].accountId,folderClient,path);
+-  for(let index=0;index<plan.length;index++){const p=plan[index],{client}=await clientFor(p.accountId);const remoteName=`${INTERNAL_PART_PREFIX}${id}-${index+1}.bin`;const state=await client.begin(remoteName,'application/octet-stream',p.size,null,`${id}-${index+1}`);
+-   shards.push({...p,name:remoteName,state,parts:new Map()});}
+-  const s:Session={id,userId,accountId:plan[0].accountId,accountName:`${plan.length} cuentas`,name,mime,size,path,parentId,mode:'sharded',parts:new Map(),shards,created:Date.now(),batch};
+-  sessions.set(id,s);if(batch)batches.set(batch,{accountId:s.accountId,at:Date.now()});return{session:s,remaining:0,capacity};
+- }catch(error){for(const p of plan)accountManager.release(p.accountId,BigInt(p.size));for(const shard of shards)try{const {client}=await clientFor(shard.accountId);await client.abort(shard.state);}catch{}throw error;}
++async function shardPlan(
++  userId: string,
++  size: number,
++  path: string,
++  batch?: string,
++  excluded: string[] = [],
++) {
++  const [user, accounts] = await Promise.all([
++    prisma.user.findUnique({
++      where: { id: userId },
++      select: { uploadThreshold: true, uploadStrategy: true },
++    }),
++    prisma.drimeAccount.findMany({
++      where: {
++        userId,
++        isActive: true,
++        allowUploads: true,
++        isBlocked: false,
++        id: { notIn: excluded },
++      },
++      orderBy: { createdAt: "asc" },
++    }),
++  ]);
++  const threshold = BigInt(user?.uploadThreshold ?? 95),
++    preferred: string[] = [];
++  const b = batch && batches.get(batch);
++  if (b) preferred.push(b.accountId);
++  if (path !== "/") {
++    const segs = path.split("/").filter(Boolean);
++    const parent = segs.length > 1 ? "/" + segs.slice(0, -1).join("/") : "/";
++    const owners = await prisma.file.findMany({
++      where: {
++        account: { userId },
++        mimeType: "folder",
++        folderPath: parent,
++        fileName: segs[segs.length - 1],
++      },
++      select: { accountId: true },
++    });
++    preferred.push(...owners.map((o) => o.accountId));
++  }
++  const eligible = [] as {
++    a: (typeof accounts)[number];
++    free: bigint;
++    maximumReserved: bigint;
++  }[];
++  for (const a of accounts) {
++    if (!(await isAccountWithinPlan(userId, a.id)) || a.totalSpace <= 0n)
++      continue;
++    const limit = (a.totalSpace * threshold) / 100n;
++    const free = limit - a.usedSpace - reservedOf(a.id);
++    if (free > 0n) eligible.push({ a, free, maximumReserved: limit - a.usedSpace });
++  }
++  const priority = new Map(preferred.map((id, i) => [id, i]));
++  if (user?.uploadStrategy === "balance")
++    eligible.sort((x, y) => Number(y.free - x.free));
++  else
++    eligible.sort(
++      (x, y) => (priority.get(x.a.id) ?? 9999) - (priority.get(y.a.id) ?? 9999),
++    );
++  let remaining = BigInt(size),
++    offset = 0;
++  const plan: {
++    accountId: string;
++    accountName: string;
++    offset: number;
++    size: number;
++  }[] = [];
++  for (const { a, free: available } of eligible) {
++    let free = available;
++    while (free > 0n && remaining > 0n && plan.length < MAX_SHARDS) {
++      const cap = [free, remaining, BigInt(SHARD_SIZE)].reduce((x, y) =>
++        x < y ? x : y,
++      );
++      const amount =
++        remaining <= cap ? cap : (cap / BigInt(PART)) * BigInt(PART);
++      if (amount <= 0n) break;
++      plan.push({
++        accountId: a.id,
++        accountName: a.name,
++        offset,
++        size: Number(amount),
++      });
++      offset += Number(amount);
++      remaining -= amount;
++      free -= amount;
++    }
++  }
++  return {
++    plan,
++    remaining: Number(remaining),
++    capacity: Number(BigInt(size) - remaining),
++    maximumReservedByAccount: new Map(
++      eligible.map(({ a, maximumReserved }) => [a.id, maximumReserved]),
++    ),
++  };
+ }
+-async function pick(userId:string,size:number,path:string,batch?:string,excluded:string[]=[],target?:string){if(target){const a=await prisma.drimeAccount.findFirst({where:{id:target,userId}});if(!a)throw Object.assign(new Error('Cuenta de destino no encontrada'),{status:404,code:'TARGET_NOT_FOUND'});if(!a.isActive)throw Object.assign(new Error(`La cuenta «${a.name}» está pausada; actívala en Configuración`),{code:'TARGET_UNAVAILABLE'});if(excluded.includes(a.id))throw Object.assign(new Error(`La cuenta «${a.name}» no tiene espacio suficiente`),{code:'TARGET_FULL'});const free=a.totalSpace-a.usedSpace-(reservedOf(a.id));if(a.totalSpace>0n&&BigInt(size)>free)throw Object.assign(new Error(`La cuenta «${a.name}» no tiene espacio suficiente para este archivo`),{code:'TARGET_FULL'});return a;}
+-const prefer:string[]=[];const b=batch&&batches.get(batch);if(b)prefer.push(b.accountId);
+- if(path!=='/'){const parts=path.split('/').filter(Boolean);const parent=parts.length>1?'/'+parts.slice(0,-1).join('/'):'/';const owners=await prisma.file.findMany({where:{account:{userId},mimeType:'folder',folderPath:parent,fileName:parts[parts.length-1]},select:{accountId:true}});prefer.push(...owners.map(o=>o.accountId));}
+- const acc=await accountManager.selectBestAccount(userId,BigInt(size),excluded,prefer);if(batch)batches.set(batch,{accountId:acc.id,at:Date.now()});return acc;}
+-uploadsRouter.post('/init',async(req,res,next)=>{try{const x=z.object({name:z.string().min(1).max(255),size:z.coerce.number().int().min(0),mime:z.string().max(200).optional(),path:z.string().max(2000).optional(),batch:z.string().max(100).optional(),accountId:z.string().uuid().optional()}).parse(req.body);
+- const path=cleanPath(x.path);const name=x.name.replace(/[\\/]/g,'_');const mime=x.mime||'application/octet-stream';const excluded:string[]=[];
+- try{for(let attempt=0;attempt<6;attempt++){const acc=await pick(req.userId!,x.size,path,x.batch,excluded,x.accountId);const {client}=await clientFor(acc.id);
+-  try{const parentId=await ensureFolder(acc.id,client,path);const id=crypto.randomUUID();const mode=acc.provider==='GDRIVE'&&x.size>=SIMPLE?'direct':x.size<SIMPLE?'simple':'multipart';const s:Session={id,userId:req.userId!,accountId:acc.id,accountName:acc.name,name,mime,size:x.size,path,parentId,mode,parts:new Map(),created:Date.now(),batch:x.batch,fixed:!!x.accountId};
+-   if(s.mode==='multipart'||s.mode==='direct')s.state=await client.begin(name,mime,x.size,parentId,s.mode==='direct'?id:undefined);
+-   accountManager.reserve(acc.id,BigInt(x.size));sessions.set(s.id,s);return res.status(201).json({id:s.id,mode:s.mode,partSize:PART,parts:s.mode==='multipart'?Math.max(1,Math.ceil(x.size/PART)):1,...(s.mode==='direct'?{uploadUrl:s.state?.uri}:{}),account:{id:acc.id,name:acc.name}});
+-  }catch(e){if(!isCapacityError(e))throw e;await accountManager.block(acc.id);excluded.push(acc.id);}}
+- }catch(e:any){if(e?.code!=='NO_SPACE_AVAILABLE')throw e;}
+- if(!x.accountId&&x.size>=SHARDING_THRESHOLD){const result=await createShardedSession(req.userId!,name,mime,x.size,path,x.batch,excluded);if(result.session){const s=result.session;return res.status(201).json({id:s.id,mode:s.mode,partSize:PART,parts:Math.max(1,Math.ceil(x.size/PART)),account:{id:s.accountId,name:s.accountName},storageAccounts:[...new Set(s.shards!.map(shard=>shard.accountName))]});}
+-  const available=Math.max(0,result.capacity);return res.status(507).json({error:'NO_SPACE_AVAILABLE',message:`El espacio disponible de tus cuentas conectadas (${available} bytes) no alcanza para este archivo. Conecta otra cuenta con espacio e inténtalo de nuevo.`});}
+- throw new NoSpaceError();}catch(e:any){if(e?.code==='NO_SPACE_AVAILABLE')return res.status(507).json({error:'NO_SPACE_AVAILABLE',message:'Ninguna cuenta tiene espacio suficiente; conecta otra cuenta con más espacio.'});if(['TARGET_NOT_FOUND','TARGET_UNAVAILABLE','TARGET_FULL'].includes(e?.code))return res.status(e.code==='TARGET_NOT_FOUND'?404:507).json({error:e.code,message:e.message});next(e);}});
+-const own=(req:any,res:any)=>{const s=sessions.get(req.params.id);if(!s||s.userId!==req.userId){res.status(404).json({error:'UPLOAD_NOT_FOUND'});return null;}return s;};
++async function createShardedSession(
++  userId: string,
++  name: string,
++  mime: string,
++  size: number,
++  path: string,
++  batch?: string,
++  excluded: string[] = [],
++) {
++  let lastPlan = {
++    plan: [] as Awaited<ReturnType<typeof shardPlan>>["plan"],
++    remaining: size,
++    capacity: 0,
++    maximumReservedByAccount: new Map<string, bigint>(),
++  };
+ 
+-uploadsRouter.get('/:id',async(req,res)=>{
+- const completed=completedUploads.get(req.params.id);
+- if(completed&&completed.userId===req.userId)return res.json({id:req.params.id,status:'complete'});
+- const s=own(req,res);if(!s)return;s.created=Date.now();
+- res.json({id:s.id,status:'active',mode:s.mode,partSize:PART,parts:s.mode==='multipart'||s.mode==='sharded'?Math.max(1,Math.ceil(s.size/PART)):1,completedParts:[...s.parts.keys()],inProgress:!!s.simpleInProgress||!!s.completing,account:{id:s.accountId,name:s.accountName}});
++  for (let attempt = 0; attempt < 3; attempt++) {
++    lastPlan = await shardPlan(userId, size, path, batch, excluded);
++    const { plan, remaining, capacity, maximumReservedByAccount } = lastPlan;
++    if (remaining > 0 || plan.length < 2)
++      return { session: null, remaining, capacity };
++
++    const id = crypto.randomUUID();
++    const reservationRequests = plan.map((shard, index) => ({
++      id: `${id}:${index}`,
++      accountId: shard.accountId,
++      bytes: BigInt(shard.size),
++    }));
++    if (
++      !accountManager.reserveBatchIfWithin(
++        reservationRequests,
++        maximumReservedByAccount,
++      )
++    ) {
++      continue;
++    }
++
++    const shards: StorageShard[] = [];
++    try {
++      const { client: folderClient } = await clientFor(plan[0].accountId);
++      const parentId = await ensureFolder(plan[0].accountId, folderClient, path);
++      for (let index = 0; index < plan.length; index++) {
++        const p = plan[index];
++        const { client } = await clientFor(p.accountId);
++        const remoteName = `${INTERNAL_PART_PREFIX}${id}-${index + 1}.bin`;
++        const state = await client.begin(
++          remoteName,
++          "application/octet-stream",
++          p.size,
++          null,
++          `${id}-${index + 1}`,
++        );
++        shards.push({
++          ...p,
++          reservationId: reservationRequests[index].id,
++          name: remoteName,
++          state,
++          parts: new Map(),
++        });
++      }
++
++      const s: Session = {
++        id,
++        reservationId: id,
++        userId,
++        accountId: plan[0].accountId,
++        accountName: `${plan.length} cuentas`,
++        name,
++        mime,
++        size,
++        path,
++        parentId,
++        mode: "sharded",
++        parts: new Map(),
++        shards,
++        created: Date.now(),
++        batch,
++      };
++      sessions.set(id, s);
++      if (batch) batches.set(batch, { accountId: s.accountId, at: Date.now() });
++      return { session: s, remaining: 0, capacity };
++    } catch (error) {
++      for (const request of reservationRequests)
++        accountManager.release(request.id);
++      for (const shard of shards)
++        try {
++          const { client } = await clientFor(shard.accountId);
++          await client.abort(shard.state);
++        } catch {}
++      throw error;
++    }
++  }
++
++  return {
++    session: null,
++    remaining: lastPlan.remaining,
++    capacity: lastPlan.capacity,
++  };
++}
++async function pick(
++  userId: string,
++  size: number,
++  path: string,
++  batch?: string,
++  excluded: string[] = [],
++  target?: string,
++  reservationId?: string,
++) {
++  if (!reservationId)
++    throw new Error("An upload reservation ID is required.");
++  if (target) {
++    const a = await prisma.drimeAccount.findFirst({
++      where: { id: target, userId },
++    });
++    if (!a)
++      throw Object.assign(new Error("Cuenta de destino no encontrada"), {
++        status: 404,
++        code: "TARGET_NOT_FOUND",
++      });
++    if (!a.isActive || a.isBlocked)
++      throw Object.assign(
++        new Error(
++          `La cuenta «${a.name}» está pausada o bloqueada por cuota; revisa su estado en Configuración`,
++        ),
++        { code: "TARGET_UNAVAILABLE" },
++      );
++    if (excluded.includes(a.id))
++      throw Object.assign(
++        new Error(`La cuenta «${a.name}» no tiene espacio suficiente`),
++        { code: "TARGET_FULL" },
++      );
++    const user = await prisma.user.findUnique({
++      where: { id: userId },
++      select: { uploadThreshold: true },
++    });
++    const threshold = BigInt(user?.uploadThreshold ?? 95);
++    const maximumUsed = a.totalSpace > 0n
++      ? (a.totalSpace * threshold) / 100n
++      : 0n;
++    const maximumReserved = a.totalSpace > 0n
++      ? maximumUsed - a.usedSpace
++      : 0n;
++    const free = a.totalSpace - a.usedSpace - reservedOf(a.id);
++    if (a.totalSpace > 0n && BigInt(size) > free)
++      throw Object.assign(
++        new Error(
++          `La cuenta «${a.name}» no tiene espacio suficiente para este archivo`,
++        ),
++        { code: "TARGET_FULL" },
++      );
++    if (a.totalSpace > 0n) {
++      const reserved = accountManager.reserveIfWithin(
++        a.id,
++        BigInt(size),
++        maximumReserved,
++        reservationId,
++      );
++      if (!reserved)
++        throw Object.assign(
++          new Error(
++            `La cuenta «${a.name}» no tiene espacio suficiente para este archivo`,
++          ),
++          { code: "TARGET_FULL" },
++        );
++    } else {
++      accountManager.reserve(a.id, BigInt(size), reservationId);
++    }
++    return a;
++  }
++  const prefer: string[] = [];
++  const b = batch && batches.get(batch);
++  if (b) prefer.push(b.accountId);
++  if (path !== "/") {
++    const parts = path.split("/").filter(Boolean);
++    const parent = parts.length > 1 ? "/" + parts.slice(0, -1).join("/") : "/";
++    const owners = await prisma.file.findMany({
++      where: {
++        account: { userId },
++        mimeType: "folder",
++        folderPath: parent,
++        fileName: parts[parts.length - 1],
++      },
++      select: { accountId: true },
++    });
++    prefer.push(...owners.map((o) => o.accountId));
++  }
++  const acc = await accountManager.selectAndReserveBestAccount(
++    userId,
++    BigInt(size),
++    reservationId,
++    excluded,
++    prefer,
++  );
++  if (batch) batches.set(batch, { accountId: acc.id, at: Date.now() });
++  return acc;
++}
++uploadsRouter.post("/init", async (req, res, next) => {
++  try {
++    const x = z
++      .object({
++        name: z.string().min(1).max(255),
++        size: z.coerce.number().int().min(0),
++        mime: z.string().max(200).optional(),
++        path: z.string().max(2000).optional(),
++        batch: z.string().max(100).optional(),
++        accountId: z.string().uuid().optional(),
++      })
++      .parse(req.body);
++    const path = cleanPath(x.path);
++    const name = x.name.replace(/[\\/]/g, "_");
++    const mime = x.mime || "application/octet-stream";
++    const excluded: string[] = [];
++    try {
++      for (let attempt = 0; attempt < 6; attempt++) {
++        const reservationId = crypto.randomUUID();
++        const acc = await pick(
++          req.userId!,
++          x.size,
++          path,
++          x.batch,
++          excluded,
++          x.accountId,
++          reservationId,
++        );
++        try {
++          const { client } = await clientFor(acc.id);
++          const parentId = await ensureFolder(acc.id, client, path);
++          const id = crypto.randomUUID();
++          const mode = selectUploadMode(acc.provider, x.size, SIMPLE);
++          const s: Session = {
++            id,
++            reservationId,
++            userId: req.userId!,
++            accountId: acc.id,
++            accountName: acc.name,
++            name,
++            mime,
++            size: x.size,
++            path,
++            parentId,
++            mode,
++            parts: new Map(),
++            created: Date.now(),
++            batch: x.batch,
++            fixed: !!x.accountId,
++          };
++          if (s.mode === "multipart" || s.mode === "direct")
++            s.state = await client.begin(
++              name,
++              mime,
++              x.size,
++              parentId,
++              s.mode === "direct" ? id : undefined,
++            );
++          sessions.set(s.id, s);
++          return res
++            .status(201)
++            .json({
++              id: s.id,
++              mode: s.mode,
++              partSize: PART,
++              parts:
++                s.mode === "multipart"
++                  ? Math.max(1, Math.ceil(x.size / PART))
++                  : 1,
++              ...(s.mode === "direct" ? { uploadUrl: s.state?.uri } : {}),
++              account: { id: acc.id, name: acc.name },
++            });
++        } catch (e) {
++          accountManager.release(reservationId);
++          if (!isCapacityError(e)) throw e;
++          await accountManager.block(acc.id);
++          excluded.push(acc.id);
++        }
++      }
++    } catch (e: any) {
++      if (e?.code !== "NO_SPACE_AVAILABLE") throw e;
++    }
++    if (!x.accountId && x.size >= SHARDING_THRESHOLD) {
++      const result = await createShardedSession(
++        req.userId!,
++        name,
++        mime,
++        x.size,
++        path,
++        x.batch,
++        excluded,
++      );
++      if (result.session) {
++        const s = result.session;
++        return res
++          .status(201)
++          .json({
++            id: s.id,
++            mode: s.mode,
++            partSize: PART,
++            parts: Math.max(1, Math.ceil(x.size / PART)),
++            account: { id: s.accountId, name: s.accountName },
++            storageAccounts: [
++              ...new Set(s.shards!.map((shard) => shard.accountName)),
++            ],
++          });
++      }
++      const available = Math.max(0, result.capacity);
++      return res
++        .status(507)
++        .json({
++          error: "NO_SPACE_AVAILABLE",
++          message: `El espacio disponible de tus cuentas conectadas (${available} bytes) no alcanza para este archivo. Conecta otra cuenta con espacio e inténtalo de nuevo.`,
++        });
++    }
++    throw new NoSpaceError();
++  } catch (e: any) {
++    if (e?.code === "NO_SPACE_AVAILABLE")
++      return res
++        .status(507)
++        .json({
++          error: "NO_SPACE_AVAILABLE",
++          message:
++            "Ninguna cuenta tiene espacio suficiente; conecta otra cuenta con más espacio.",
++        });
++    if (
++      ["TARGET_NOT_FOUND", "TARGET_UNAVAILABLE", "TARGET_FULL"].includes(
++        e?.code,
++      )
++    )
++      return res
++        .status(e.code === "TARGET_NOT_FOUND" ? 404 : 507)
++        .json({ error: e.code, message: e.message });
++    next(e);
++  }
++});
++const own = (req: any, res: any) => {
++  const s = sessions.get(req.params.id);
++  if (!s || s.userId !== req.userId) {
++    res.status(404).json({ error: "UPLOAD_NOT_FOUND" });
++    return null;
++  }
++  if (!renewReservations(s)) {
++    void discardSession(s);
++    res.status(404).json({ error: "UPLOAD_NOT_FOUND" });
++    return null;
++  }
++  s.created = Date.now();
++  return s;
++};
++
++uploadsRouter.get("/:id", async (req, res) => {
++  const completed = completedUploads.get(req.params.id);
++  if (completed && completed.userId === req.userId)
++    return res.json({ id: req.params.id, status: "complete" });
++  const s = own(req, res);
++  if (!s) return;
++  s.created = Date.now();
++  res.json({
++    id: s.id,
++    status: "active",
++    mode: s.mode,
++    partSize: PART,
++    parts:
++      s.mode === "multipart" || s.mode === "sharded"
++        ? Math.max(1, Math.ceil(s.size / PART))
++        : 1,
++    completedParts: [...s.parts.keys()],
++    inProgress: !!s.simpleInProgress || !!s.completing,
++    account: { id: s.accountId, name: s.accountName },
++  });
++});
++uploadsRouter.get("/:id/direct-status", async (req, res, next) => {
++  try {
++    const s = own(req, res);
++    if (!s) return;
++    if (s.mode !== "direct")
++      return res.status(400).json({ error: "NOT_DIRECT_UPLOAD" });
++    s.created = Date.now();
++    const { client } = await clientFor(s.accountId);
++    if (!client.directStatus)
++      return res.status(400).json({ error: "DIRECT_UPLOAD_UNSUPPORTED" });
++    res.json(await client.directStatus(s.state));
++  } catch (e: any) {
++    if (e?.code === "DIRECT_SESSION_EXPIRED")
++      return res.status(404).json({ error: "DIRECT_SESSION_EXPIRED" });
++    next(e);
++  }
++});
++async function finish(req: any, res: any, s: Session, remote: DrimeFile) {
++  const f = await saveEntry(
++    s.accountId,
++    {
++      id: remote.id,
++      name: remote.name || s.name,
++      file_size: remote.size || s.size,
++      mime: remote.mimeType || s.mime,
++      extension: remote.extension,
++      hash: remote.hash,
++      created_at: remote.createdAt,
++      updated_at: remote.createdAt,
++      type: undefined,
++    },
++    s.path,
++  );
++  if (remote.thumbnailUrl)
++    await prisma.file.update({
++      where: { id: f.id },
++      data: { thumbnailUrl: remote.thumbnailUrl },
++    });
++  try {
++    const a = await prisma.drimeAccount.findUnique({
++      where: { id: s.accountId },
++    });
++    if (a) {
++      if (s.mode === "direct") {
++        const { client } = await clientFor(s.accountId);
++        const quota = await client.quota();
++        await accountManager.applyQuota(a.id, quota.totalSpace, quota.usedSpace);
++      } else {
++        const used = a.usedSpace + BigInt(s.size);
++        await accountManager.applyQuota(a.id, a.totalSpace, used);
++      }
++    }
++  } catch (error: any) {
++    console.warn("upload quota refresh", s.accountId, error?.message || error);
++  }
++  sessions.delete(s.id);
++  releaseReservations(s);
++  completedUploads.set(s.id, { userId: s.userId, at: Date.now() });
++  res.status(201).json(jsonBigInt(withUrl(req, f)));
++}
++uploadsRouter.post("/direct-complete", async (req, res, next) => {
++  try {
++    const x = z
++      .object({
++        sessionId: z.string().uuid(),
++        accountId: z.string().uuid(),
++        name: z.string().min(1).max(255),
++        size: z.coerce.number().int().min(0),
++        mime: z.string().max(200).optional(),
++        path: z.string().max(2000).optional(),
++      })
++      .parse(req.body);
++    const path = cleanPath(x.path);
++    const name = x.name.replace(/[\\/]/g, "_");
++    const mime = x.mime || "application/octet-stream";
++    const completed = completedUploads.get(x.sessionId);
++    if (completed?.userId === req.userId)
++      return res.json({ id: x.sessionId, status: "complete" });
++    let s = sessions.get(x.sessionId);
++    if (s) {
++      if (s.userId !== req.userId)
++        return res.status(404).json({ error: "UPLOAD_NOT_FOUND" });
++      if (
++        s.mode !== "direct" ||
++        s.accountId !== x.accountId ||
++        s.name !== name ||
++        s.size !== x.size ||
++        s.path !== path ||
++        s.mime !== mime
++      )
++        return res.status(409).json({ error: "UPLOAD_MISMATCH" });
++    } else {
++      const a = await prisma.drimeAccount.findFirst({
++        where: { id: x.accountId, userId: req.userId },
++      });
++      if (!a) return res.status(404).json({ error: "ACCOUNT_NOT_FOUND" });
++      if (a.provider !== "GDRIVE")
++        return res.status(400).json({ error: "DIRECT_UPLOAD_UNSUPPORTED" });
++      const { client } = await clientFor(a.id);
++      const parentId = await ensureFolder(a.id, client, path);
++      s = {
++        id: x.sessionId,
++        reservationId: x.sessionId,
++        userId: req.userId!,
++        accountId: a.id,
++        accountName: a.name,
++        name,
++        mime,
++        size: x.size,
++        path,
++        parentId,
++        mode: "direct",
++        parts: new Map(),
++        created: Date.now(),
++      };
++    }
++    if (s.completing)
++      return res.status(409).json({ error: "UPLOAD_IN_PROGRESS" });
++    s.completing = true;
++    try {
++      const { client } = await clientFor(s.accountId);
++      if (!client.verifyUploadedFile)
++        return res.status(400).json({ error: "DIRECT_UPLOAD_UNSUPPORTED" });
++      const remote =
++        s.remoteResult ||
++        (await client.verifyUploadedFile(s.id, s.parentId, s.size, s.name));
++      s.remoteResult = remote;
++      return await finish(req, res, s, remote);
++    } catch (e: any) {
++      s.completing = false;
++      if (e?.code === "DIRECT_UPLOAD_NOT_FOUND")
++        return res.status(409).json({ error: "DIRECT_UPLOAD_NOT_READY" });
++      throw e;
++    }
++  } catch (e) {
++    next(e);
++  }
++});
++uploadsRouter.put(
++  "/:id/simple",
++  raw({ type: () => true, limit: SIMPLE + 1024 }),
++  async (req, res, next) => {
++    const s = own(req, res);
++    if (!s) return;
++    s.created = Date.now();
++    if (s.simpleInProgress)
++      return res.status(409).json({ error: "UPLOAD_IN_PROGRESS" });
++    s.simpleInProgress = true;
++    try {
++      const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
++      const excluded: string[] = [];
++      for (let attempt = 0; attempt < 6; attempt++) {
++        const { client } = await clientFor(s.accountId);
++        try {
++          const remote =
++            s.remoteResult ||
++            (await client.uploadSimple(body, s.name, s.mime, s.parentId));
++          s.remoteResult = remote;
++          return await finish(req, res, s, remote);
++        } catch (e) {
++          if (!isCapacityError(e)) throw e;
++          await accountManager.block(s.accountId);
++          accountManager.release(s.reservationId);
++          excluded.push(s.accountId);
++          if (s.fixed) {
++            await discardSession(s);
++            throw Object.assign(
++              new Error(`La cuenta «${s.accountName}» se quedó sin espacio`),
++              { code: "TARGET_FULL" },
++            );
++          }
++          const acc = await pick(
++            s.userId,
++            s.size,
++            s.path,
++            undefined,
++            excluded,
++            undefined,
++            s.reservationId,
++          );
++          s.accountId = acc.id;
++          s.accountName = acc.name;
++          const c2 = await clientFor(acc.id);
++          s.parentId = await ensureFolder(acc.id, c2.client, s.path);
++        }
++      }
++      throw new NoSpaceError();
++    } catch (e: any) {
++      if (e?.code === "NO_SPACE_AVAILABLE") {
++        await discardSession(s);
++        return res
++          .status(507)
++          .json({
++            error: "NO_SPACE_AVAILABLE",
++            message: "Ninguna cuenta tiene espacio suficiente",
++          });
++      }
++      if (
++        ["TARGET_NOT_FOUND", "TARGET_UNAVAILABLE", "TARGET_FULL"].includes(
++          e?.code,
++        )
++      )
++        return res
++          .status(e.code === "TARGET_NOT_FOUND" ? 404 : 507)
++          .json({ error: e.code, message: e.message });
++      next(e);
++    } finally {
++      if (sessions.has(s.id)) s.simpleInProgress = false;
++    }
++  },
++);
++uploadsRouter.put(
++  "/:id/parts/:n",
++  raw({ type: () => true, limit: PART + 1024 }),
++  async (req, res, next) => {
++    try {
++      const s = own(req, res);
++      if (!s) return;
++      if (s.mode !== "multipart" && s.mode !== "sharded")
++        return res.status(400).json({ error: "NOT_MULTIPART" });
++      const n = Number(req.params.n);
++      if (!Number.isInteger(n) || n < 1 || n > MAX_PARTS)
++        return res.status(400).json({ error: "BAD_PART" });
++      const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
++      if (!body.length) return res.status(400).json({ error: "EMPTY_PART" });
++      if (s.mode === "sharded") {
++        const start = (n - 1) * PART,
++          expected = Math.min(PART, s.size - start);
++        if (start >= s.size || body.length !== expected)
++          return res.status(400).json({ error: "BAD_PART_SIZE" });
++        const shard = s.shards!.find(
++          (item) => start >= item.offset && start < item.offset + item.size,
++        );
++        if (!shard || start + body.length > shard.offset + shard.size)
++          return res.status(400).json({ error: "BAD_PART_BOUNDARY" });
++        const localPart = Math.floor((start - shard.offset) / PART) + 1;
++        const { client } = await clientFor(shard.accountId);
++        const etag = await client.put(shard.state, localPart, body);
++        shard.parts.set(localPart, etag);
++        s.parts.set(n, etag);
++        s.created = Date.now();
++        return res.json({ ok: true, part: n, account: shard.accountName });
++      }
++      const { client } = await clientFor(s.accountId);
++      const etag = await client.put(s.state, n, body);
++      s.parts.set(n, etag);
++      s.created = Date.now();
++      res.json({ ok: true, part: n });
++    } catch (e) {
++      const s = sessions.get(req.params.id);
++      if (s && isCapacityError(e)) {
++        const accountId =
++          s.shards?.find((shard) => !shard.remote)?.accountId || s.accountId;
++        await accountManager.block(accountId);
++        await discardSession(s);
++        return res
++          .status(507)
++          .json({
++            error: "NO_SPACE_RETRY",
++            message:
++              "Una cuenta se quedó sin espacio. Conecta otra cuenta con capacidad e inicia de nuevo la subida.",
++          });
++      }
++      next(e);
++    }
++  },
++);
++async function finishSharded(req: any, res: any, s: Session) {
++  const shards = s.shards || [],
++    expected = Math.max(1, Math.ceil(s.size / PART));
++  if (s.parts.size < expected)
++    return res
++      .status(400)
++      .json({ error: "MISSING_PARTS", have: s.parts.size, expected });
++  for (const shard of shards) {
++    const count = Math.max(1, Math.ceil(shard.size / PART));
++    if (shard.parts.size < count)
++      return res
++        .status(400)
++        .json({
++          error: "MISSING_PARTS",
++          have: shard.parts.size,
++          expected: count,
++          account: shard.accountName,
++        });
++  }
++  if (s.completing)
++    return res.status(409).json({ error: "UPLOAD_IN_PROGRESS" });
++  s.completing = true;
++  try {
++    const manifest: VirtualStorageManifest = {
++      version: 1,
++      totalSize: s.size,
++      parts: [],
++    };
++    for (const shard of shards) {
++      if (!shard.remote) {
++        const { client } = await clientFor(shard.accountId);
++        shard.remote = await client.finish(
++          shard.state,
++          [...shard.parts].map(([PartNumber, ETag]) => ({ PartNumber, ETag })),
++          shard.name,
++          "application/octet-stream",
++          shard.size,
++          null,
++        );
++      }
++      if (shard.remote.size && shard.remote.size !== shard.size)
++        throw new Error("STORAGE_PART_SIZE_MISMATCH");
++      manifest.parts.push({
++        accountId: shard.accountId,
++        drimeFileId: shard.remote.id,
++        downloadUrl: shard.remote.downloadUrl || null,
++        fileName: shard.remote.name || shard.name,
++        offset: shard.offset,
++        size: shard.size,
++      });
++    }
++    const marker = encodeVirtualStorage(manifest),
++      extension = s.name.includes(".")
++        ? s.name.split(".").pop()!.toLowerCase()
++        : null;
++    let file: any;
++    try {
++      file = await prisma.file.create({
++        data: {
++          accountId: s.accountId,
++          drimeFileId: `hcparts-${s.id}`,
++          fileName: s.name,
++          extension,
++          mimeType: s.mime,
++          fileType: detectType({ name: s.name, mime: s.mime }),
++          size: BigInt(s.size),
++          folderPath: s.path,
++          thumbnailUrl: null,
++          downloadUrl: marker,
++          uploadedAt: new Date(),
++        },
++        include: {
++          tags: { include: { tag: true } },
++          account: { select: { id: true, name: true } },
++        },
++      });
++    } catch (error) {
++      await deleteVirtualStorage(marker, s.userId);
++      throw error;
++    }
++    await Promise.all(
++      [...new Set(shards.map((shard) => shard.accountId))].map(
++        async (accountId) => {
++          try {
++            const { client } = await clientFor(accountId),
++              quota = await client.quota();
++            await accountManager.applyQuota(
++              accountId,
++              quota.totalSpace,
++              quota.usedSpace,
++            );
++          } catch (error: any) {
++            console.warn(
++              "multipart quota refresh",
++              accountId,
++              error?.message || error,
++            );
++          }
++        },
++      ),
++    );
++    sessions.delete(s.id);
++    releaseReservations(s);
++    completedUploads.set(s.id, { userId: s.userId, at: Date.now() });
++    return res.status(201).json(jsonBigInt(withUrl(req, file)));
++  } catch (error: any) {
++    s.completing = false;
++    if (isCapacityError(error)) {
++      const affected =
++        shards.find((shard) => !shard.remote)?.accountId || s.accountId;
++      await accountManager.block(affected);
++      await discardSession(s);
++      return res
++        .status(507)
++        .json({
++          error: "NO_SPACE_RETRY",
++          message:
++            "Una cuenta se quedó sin espacio. Conecta otra cuenta con capacidad e inicia de nuevo la subida.",
++        });
++    }
++    throw error;
++  }
++}
++uploadsRouter.post("/:id/complete", async (req, res, next) => {
++  try {
++    const completed = completedUploads.get(req.params.id);
++    if (completed?.userId === req.userId)
++      return res.json({ id: req.params.id, status: "complete" });
++    const s = own(req, res);
++    if (!s) return;
++    const expected = Math.max(1, Math.ceil(s.size / PART));
++    if (s.parts.size < expected)
++      return res
++        .status(400)
++        .json({ error: "MISSING_PARTS", have: s.parts.size, expected });
++    if (s.mode === "sharded") return await finishSharded(req, res, s);
++    if (s.completing)
++      return res.status(409).json({ error: "UPLOAD_IN_PROGRESS" });
++    s.completing = true;
++    const { client } = await clientFor(s.accountId);
++    try {
++      const remote =
++        s.remoteResult ||
++        (await client.finish(
++          s.state,
++          [...s.parts].map(([PartNumber, ETag]) => ({ PartNumber, ETag })),
++          s.name,
++          s.mime,
++          s.size,
++          s.parentId,
++        ));
++      s.remoteResult = remote;
++      return await finish(req, res, s, remote);
++    } catch (e) {
++      s.completing = false;
++      if (isCapacityError(e)) {
++        await accountManager.block(s.accountId);
++        await discardSession(s);
++        return res
++          .status(507)
++          .json({
++            error: "NO_SPACE_RETRY",
++            message:
++              "La cuenta se llenó durante la subida; reintenta y se usará otra cuenta",
++          });
++      }
++      throw e;
++    }
++  } catch (e) {
++    next(e);
++  }
++});
++uploadsRouter.delete("/:id", async (req, res) => {
++  const s = own(req, res);
++  if (!s) return;
++  await discardSession(s);
++  res.status(204).end();
+ });
+-uploadsRouter.get('/:id/direct-status',async(req,res,next)=>{try{const s=own(req,res);if(!s)return;if(s.mode!=='direct')return res.status(400).json({error:'NOT_DIRECT_UPLOAD'});s.created=Date.now();const {client}=await clientFor(s.accountId);if(!client.directStatus)return res.status(400).json({error:'DIRECT_UPLOAD_UNSUPPORTED'});res.json(await client.directStatus(s.state));}catch(e:any){if(e?.code==='DIRECT_SESSION_EXPIRED')return res.status(404).json({error:'DIRECT_SESSION_EXPIRED'});next(e);}});
+-async function finish(req:any,res:any,s:Session,remote:DrimeFile){
+- const f=await saveEntry(s.accountId,{id:remote.id,name:remote.name||s.name,file_size:remote.size||s.size,mime:remote.mimeType||s.mime,extension:remote.extension,hash:remote.hash,created_at:remote.createdAt,updated_at:remote.createdAt,type:undefined},s.path);
+- if(remote.thumbnailUrl)await prisma.file.update({where:{id:f.id},data:{thumbnailUrl:remote.thumbnailUrl}});
+- const a=await prisma.drimeAccount.findUnique({where:{id:s.accountId}});if(a){if(s.mode==='direct'){const {client}=await clientFor(s.accountId);const quota=await client.quota();await accountManager.applyQuota(a.id,quota.totalSpace,quota.usedSpace);}else{const used=a.usedSpace+BigInt(s.size);await accountManager.applyQuota(a.id,a.totalSpace,used);}}
+- sessions.delete(s.id);accountManager.release(s.accountId,BigInt(s.size));completedUploads.set(s.id,{userId:s.userId,at:Date.now()});
+- res.status(201).json(jsonBigInt(withUrl(req,f)));}
+-uploadsRouter.post('/direct-complete',async(req,res,next)=>{try{const x=z.object({sessionId:z.string().uuid(),accountId:z.string().uuid(),name:z.string().min(1).max(255),size:z.coerce.number().int().min(0),mime:z.string().max(200).optional(),path:z.string().max(2000).optional()}).parse(req.body);const path=cleanPath(x.path);const name=x.name.replace(/[\\/]/g,'_');const mime=x.mime||'application/octet-stream';let s=sessions.get(x.sessionId);
+- if(s){if(s.userId!==req.userId)return res.status(404).json({error:'UPLOAD_NOT_FOUND'});if(s.mode!=='direct'||s.accountId!==x.accountId||s.name!==name||s.size!==x.size||s.path!==path||s.mime!==mime)return res.status(409).json({error:'UPLOAD_MISMATCH'});}
+- else{const a=await prisma.drimeAccount.findFirst({where:{id:x.accountId,userId:req.userId}});if(!a)return res.status(404).json({error:'ACCOUNT_NOT_FOUND'});if(a.provider!=='GDRIVE')return res.status(400).json({error:'DIRECT_UPLOAD_UNSUPPORTED'});const {client}=await clientFor(a.id);const parentId=await ensureFolder(a.id,client,path);s={id:x.sessionId,userId:req.userId!,accountId:a.id,accountName:a.name,name,mime,size:x.size,path,parentId,mode:'direct',parts:new Map(),created:Date.now()};}
+- if(s.completing)return res.status(409).json({error:'UPLOAD_IN_PROGRESS'});s.completing=true;try{const {client}=await clientFor(s.accountId);if(!client.verifyUploadedFile)return res.status(400).json({error:'DIRECT_UPLOAD_UNSUPPORTED'});const remote=await client.verifyUploadedFile(s.id,s.parentId,s.size,s.name);return await finish(req,res,s,remote);}catch(e:any){s.completing=false;if(e?.code==='DIRECT_UPLOAD_NOT_FOUND')return res.status(409).json({error:'DIRECT_UPLOAD_NOT_READY'});throw e;}}catch(e){next(e);}});
+-uploadsRouter.put('/:id/simple',raw({type:()=>true,limit:SIMPLE+1024}),async(req,res,next)=>{const s=own(req,res);if(!s)return;s.created=Date.now();if(s.simpleInProgress)return res.status(409).json({error:'UPLOAD_IN_PROGRESS'});s.simpleInProgress=true;try{const body=Buffer.isBuffer(req.body)?req.body:Buffer.alloc(0);
+- const excluded:string[]=[];for(let attempt=0;attempt<6;attempt++){const {client}=await clientFor(s.accountId);
+-  try{const remote=await client.uploadSimple(body,s.name,s.mime,s.parentId);return await finish(req,res,s,remote);}
+-  catch(e){if(!isCapacityError(e))throw e;await accountManager.block(s.accountId);accountManager.release(s.accountId,BigInt(s.size));excluded.push(s.accountId);if(s.fixed){sessions.delete(s.id);throw Object.assign(new Error(`La cuenta «${s.accountName}» se quedó sin espacio`),{code:'TARGET_FULL'});}const acc=await pick(s.userId,s.size,s.path,undefined,excluded);const c2=await clientFor(acc.id);s.accountId=acc.id;s.accountName=acc.name;s.parentId=await ensureFolder(acc.id,c2.client,s.path);accountManager.reserve(acc.id,BigInt(s.size));}}
+- throw new NoSpaceError();}catch(e:any){if(e?.code==='NO_SPACE_AVAILABLE')return res.status(507).json({error:'NO_SPACE_AVAILABLE',message:'Ninguna cuenta tiene espacio suficiente'});if(['TARGET_NOT_FOUND','TARGET_UNAVAILABLE','TARGET_FULL'].includes(e?.code))return res.status(e.code==='TARGET_NOT_FOUND'?404:507).json({error:e.code,message:e.message});next(e);}finally{if(sessions.has(s.id))s.simpleInProgress=false;}});
+-uploadsRouter.put('/:id/parts/:n',raw({type:()=>true,limit:PART+1024}),async(req,res,next)=>{try{const s=own(req,res);if(!s)return;if(s.mode!=='multipart'&&s.mode!=='sharded')return res.status(400).json({error:'NOT_MULTIPART'});const n=Number(req.params.n);if(!Number.isInteger(n)||n<1||n>MAX_PARTS)return res.status(400).json({error:'BAD_PART'});
+- const body=Buffer.isBuffer(req.body)?req.body:Buffer.alloc(0);if(!body.length)return res.status(400).json({error:'EMPTY_PART'});
+- if(s.mode==='sharded'){const start=(n-1)*PART,expected=Math.min(PART,s.size-start);if(start>=s.size||body.length!==expected)return res.status(400).json({error:'BAD_PART_SIZE'});const shard=s.shards!.find(item=>start>=item.offset&&start<item.offset+item.size);if(!shard||start+body.length>shard.offset+shard.size)return res.status(400).json({error:'BAD_PART_BOUNDARY'});const localPart=Math.floor((start-shard.offset)/PART)+1;const {client}=await clientFor(shard.accountId);const etag=await client.put(shard.state,localPart,body);shard.parts.set(localPart,etag);s.parts.set(n,etag);s.created=Date.now();return res.json({ok:true,part:n,account:shard.accountName});}
+- const {client}=await clientFor(s.accountId);const etag=await client.put(s.state,n,body);s.parts.set(n,etag);s.created=Date.now();res.json({ok:true,part:n});}catch(e){const s=sessions.get(req.params.id);if(s&&isCapacityError(e)){const accountId=s.shards?.find(shard=>!shard.remote)?.accountId||s.accountId;await accountManager.block(accountId);await discardSession(s);return res.status(507).json({error:'NO_SPACE_RETRY',message:'Una cuenta se quedó sin espacio. Conecta otra cuenta con capacidad e inicia de nuevo la subida.'});}next(e);}});
+-async function finishSharded(req:any,res:any,s:Session){const shards=s.shards||[],expected=Math.max(1,Math.ceil(s.size/PART));if(s.parts.size<expected)return res.status(400).json({error:'MISSING_PARTS',have:s.parts.size,expected});
+- for(const shard of shards){const count=Math.max(1,Math.ceil(shard.size/PART));if(shard.parts.size<count)return res.status(400).json({error:'MISSING_PARTS',have:shard.parts.size,expected:count,account:shard.accountName});}
+- if(s.completing)return res.status(409).json({error:'UPLOAD_IN_PROGRESS'});s.completing=true;
+- try{const manifest:VirtualStorageManifest={version:1,totalSize:s.size,parts:[]};
+-  for(const shard of shards){if(!shard.remote){const {client}=await clientFor(shard.accountId);shard.remote=await client.finish(shard.state,[...shard.parts].map(([PartNumber,ETag])=>({PartNumber,ETag})),shard.name,'application/octet-stream',shard.size,null);}
+-   if(shard.remote.size&&shard.remote.size!==shard.size)throw new Error('STORAGE_PART_SIZE_MISMATCH');
+-   manifest.parts.push({accountId:shard.accountId,drimeFileId:shard.remote.id,downloadUrl:shard.remote.downloadUrl||null,fileName:shard.remote.name||shard.name,offset:shard.offset,size:shard.size});}
+-  const marker=encodeVirtualStorage(manifest),extension=s.name.includes('.')?s.name.split('.').pop()!.toLowerCase():null;
+-  let file:any;try{file=await prisma.file.create({data:{accountId:s.accountId,drimeFileId:`hcparts-${s.id}`,fileName:s.name,extension,mimeType:s.mime,fileType:detectType({name:s.name,mime:s.mime}),size:BigInt(s.size),folderPath:s.path,thumbnailUrl:null,downloadUrl:marker,uploadedAt:new Date()},include:{tags:{include:{tag:true}},account:{select:{id:true,name:true}}}});}
+-  catch(error){await deleteVirtualStorage(marker,s.userId);throw error;}
+-  await Promise.all([...new Set(shards.map(shard=>shard.accountId))].map(async accountId=>{try{const {client}=await clientFor(accountId),quota=await client.quota();await accountManager.applyQuota(accountId,quota.totalSpace,quota.usedSpace);}catch(error:any){console.warn('multipart quota refresh',accountId,error?.message||error);}}));
+-  sessions.delete(s.id);releaseReservations(s);completedUploads.set(s.id,{userId:s.userId,at:Date.now()});return res.status(201).json(jsonBigInt(withUrl(req,file)));
+- }catch(error:any){s.completing=false;if(isCapacityError(error)){const affected=shards.find(shard=>!shard.remote)?.accountId||s.accountId;await accountManager.block(affected);await discardSession(s);return res.status(507).json({error:'NO_SPACE_RETRY',message:'Una cuenta se quedó sin espacio. Conecta otra cuenta con capacidad e inicia de nuevo la subida.'});}throw error;}}
+-uploadsRouter.post('/:id/complete',async(req,res,next)=>{try{const s=own(req,res);if(!s)return;const expected=Math.max(1,Math.ceil(s.size/PART));if(s.parts.size<expected)return res.status(400).json({error:'MISSING_PARTS',have:s.parts.size,expected});
+- if(s.mode==='sharded')return await finishSharded(req,res,s);
+- if(s.completing)return res.status(409).json({error:'UPLOAD_IN_PROGRESS'});s.completing=true;const {client}=await clientFor(s.accountId);try{const remote=await client.finish(s.state,[...s.parts].map(([PartNumber,ETag])=>({PartNumber,ETag})),s.name,s.mime,s.size,s.parentId);return await finish(req,res,s,remote);}
+- catch(e){s.completing=false;if(isCapacityError(e)){await accountManager.block(s.accountId);sessions.delete(s.id);accountManager.release(s.accountId,BigInt(s.size));return res.status(507).json({error:'NO_SPACE_RETRY',message:'La cuenta se llenó durante la subida; reintenta y se usará otra cuenta'});}throw e;}}catch(e){next(e);}});
+-uploadsRouter.delete('/:id',async(req,res)=>{const s=own(req,res);if(!s)return;await discardSession(s);res.status(204).end();});
+-export {joinPath};
++export { joinPath };
+diff --git a/backend/src/services/accountManager.ts b/backend/src/services/accountManager.ts
+index 0efff8e..113be39 100644
+--- a/backend/src/services/accountManager.ts
++++ b/backend/src/services/accountManager.ts
+@@ -1,23 +1,187 @@
+-import {prisma} from '../lib.js';
+-export class NoSpaceError extends Error{code='NO_SPACE_AVAILABLE';constructor(){super('No account has enough available space');}}
+-// Bytes reservados por subidas en curso (para que subidas en paralelo no sobrellenen una cuenta).
+-const reserved=new Map<string,bigint>();
+-export const reservedOf=(id:string)=>reserved.get(id)||0n;
+-export class AccountManager{
+- reserve(id:string,n:bigint){reserved.set(id,(reserved.get(id)||0n)+n);}
+- release(id:string,n:bigint){const v=(reserved.get(id)||0n)-n;if(v>0n)reserved.set(id,v);else reserved.delete(id);}
+- async applyQuota(accountId:string,total:bigint,used:bigint){const available=total>used?total-used:0n;const a=await prisma.drimeAccount.findUnique({where:{id:accountId},select:{user:{select:{uploadThreshold:true}}}});const th=BigInt(a?.user.uploadThreshold??95);const isBlocked=total===0n||used*100n>=total*th;return prisma.drimeAccount.update({where:{id:accountId},data:{totalSpace:total,usedSpace:used,availableSpace:available,isBlocked}});}
+- /** Elige la cuenta destino: el archivo debe caber dejando la cuenta por debajo del umbral del usuario.
+-  *  Estrategia "fill": llena las cuentas en orden (y mantiene juntas las carpetas); "balance": la que tenga más espacio libre. */
+- async selectBestAccount(userId:string,fileSize:bigint,excluded:string[]=[],prefer:string[]=[]){
+-  const user=await prisma.user.findUnique({where:{id:userId},select:{uploadThreshold:true,uploadStrategy:true}});const th=BigInt(user?.uploadThreshold??95);
+-  const list=await prisma.drimeAccount.findMany({where:{userId,isActive:true,allowUploads:true,id:{notIn:excluded}},orderBy:{createdAt:'asc'}});
+-  const fits=list.filter(a=>{if(a.totalSpace===0n)return false;const used=a.usedSpace+(reserved.get(a.id)||0n)+fileSize;return used*100n<=a.totalSpace*th;});
+-  if(!fits.length)throw new NoSpaceError();
+-  for(const id of prefer){const hit=fits.find(a=>a.id===id);if(hit)return hit;}
+-  if(user?.uploadStrategy==='balance')return fits.sort((a,b)=>Number((b.availableSpace-(reserved.get(b.id)||0n))-(a.availableSpace-(reserved.get(a.id)||0n))))[0];
+-  return fits[0];}
+- async block(accountId:string){return prisma.drimeAccount.update({where:{id:accountId},data:{isBlocked:true}});}
+- async unblock(accountId:string){return prisma.drimeAccount.update({where:{id:accountId},data:{isBlocked:false}});}
++import { prisma } from '../lib.js';
++import { ReservationLedger, type ReservationRequest } from './reservationLedger.js';
++
++export class NoSpaceError extends Error {
++  readonly code = 'NO_SPACE_AVAILABLE';
++
++  constructor() {
++    super('No account has enough available space');
++    this.name = 'NoSpaceError';
++  }
+ }
+-export const accountManager=new AccountManager();
++
++const RESERVATION_TTL_MS = 6 * 60 * 60 * 1000;
++const reservations = new ReservationLedger(RESERVATION_TTL_MS);
++
++export const reservedOf = (accountId: string): bigint => reservations.reserved(accountId);
++
++export class AccountManager {
++  reserve(accountId: string, bytes: bigint, leaseId: string): string {
++    return reservations.reserve(accountId, bytes, leaseId);
++  }
++
++  reserveIfWithin(
++    accountId: string,
++    bytes: bigint,
++    maximumReserved: bigint,
++    leaseId: string,
++  ): string | null {
++    return reservations.reserveIfWithin(accountId, bytes, maximumReserved, leaseId);
++  }
++
++  reserveBatchIfWithin(
++    requests: ReservationRequest[],
++    maximumReservedByAccount: ReadonlyMap<string, bigint>,
++  ): boolean {
++    return reservations.reserveBatchIfWithin(requests, maximumReservedByAccount);
++  }
++
++  renew(leaseId: string): boolean {
++    return reservations.renew(leaseId);
++  }
++
++  release(leaseId: string): boolean {
++    return reservations.release(leaseId);
++  }
++
++  cleanupExpiredReservations(): number {
++    return reservations.releaseExpired();
++  }
++
++  async applyQuota(accountId: string, total: bigint, used: bigint) {
++    const available = total > used ? total - used : 0n;
++    const account = await prisma.drimeAccount.findUnique({
++      where: { id: accountId },
++      select: { user: { select: { uploadThreshold: true } } },
++    });
++    const threshold = BigInt(account?.user.uploadThreshold ?? 95);
++    const isBlocked = total === 0n || used * 100n >= total * threshold;
++
++    return prisma.drimeAccount.update({
++      where: { id: accountId },
++      data: { totalSpace: total, usedSpace: used, availableSpace: available, isBlocked },
++    });
++  }
++
++  /**
++   * Selects and reserves synchronously after the database reads. Because no
++   * await occurs between selection and reservation, concurrent requests in
++   * this process observe the prior lease before they can select the same bytes.
++   */
++  async selectAndReserveBestAccount(
++    userId: string,
++    fileSize: bigint,
++    leaseId: string,
++    excluded: string[] = [],
++    prefer: string[] = [],
++  ) {
++    const [user, accounts] = await Promise.all([
++      prisma.user.findUnique({
++        where: { id: userId },
++        select: { uploadThreshold: true, uploadStrategy: true },
++      }),
++      prisma.drimeAccount.findMany({
++        where: {
++          userId,
++          isActive: true,
++          allowUploads: true,
++          isBlocked: false,
++          id: { notIn: excluded },
++        },
++        orderBy: { createdAt: 'asc' },
++      }),
++    ]);
++    const threshold = BigInt(user?.uploadThreshold ?? 95);
++    const fits = accounts.filter(account => {
++      if (account.totalSpace <= 0n) return false;
++      const used = account.usedSpace + reservedOf(account.id) + fileSize;
++      return used * 100n <= account.totalSpace * threshold;
++    });
++
++    if (!fits.length) throw new NoSpaceError();
++
++    let selected = fits[0];
++    for (const preferredId of prefer) {
++      const match = fits.find(account => account.id === preferredId);
++      if (match) {
++        selected = match;
++        break;
++      }
++    }
++
++    if (!prefer.some(id => id === selected.id) && user?.uploadStrategy === 'balance') {
++      selected = [...fits].sort((a, b) => {
++        const aFree = a.availableSpace - reservedOf(a.id);
++        const bFree = b.availableSpace - reservedOf(b.id);
++        return aFree === bFree ? 0 : aFree > bFree ? -1 : 1;
++      })[0];
++    }
++
++    this.reserve(selected.id, fileSize, leaseId);
++    return selected;
++  }
++
++  /**
++   * Read-only selection retained for callers that do not start an upload.
++   */
++  async selectBestAccount(
++    userId: string,
++    fileSize: bigint,
++    excluded: string[] = [],
++    prefer: string[] = [],
++  ) {
++    const [user, accounts] = await Promise.all([
++      prisma.user.findUnique({
++        where: { id: userId },
++        select: { uploadThreshold: true, uploadStrategy: true },
++      }),
++      prisma.drimeAccount.findMany({
++        where: {
++          userId,
++          isActive: true,
++          allowUploads: true,
++          isBlocked: false,
++          id: { notIn: excluded },
++        },
++        orderBy: { createdAt: 'asc' },
++      }),
++    ]);
++    const threshold = BigInt(user?.uploadThreshold ?? 95);
++    const fits = accounts.filter(account => {
++      if (account.totalSpace <= 0n) return false;
++      const used = account.usedSpace + reservedOf(account.id) + fileSize;
++      return used * 100n <= account.totalSpace * threshold;
++    });
++    if (!fits.length) throw new NoSpaceError();
++
++    for (const preferredId of prefer) {
++      const match = fits.find(account => account.id === preferredId);
++      if (match) return match;
++    }
++
++    if (user?.uploadStrategy === 'balance') {
++      return [...fits].sort((a, b) => {
++        const aFree = a.availableSpace - reservedOf(a.id);
++        const bFree = b.availableSpace - reservedOf(b.id);
++        return aFree === bFree ? 0 : aFree > bFree ? -1 : 1;
++      })[0];
++    }
++    return fits[0];
++  }
++
++  async block(accountId: string) {
++    return prisma.drimeAccount.update({
++      where: { id: accountId },
++      data: { isBlocked: true },
++    });
++  }
++
++  async unblock(accountId: string) {
++    return prisma.drimeAccount.update({
++      where: { id: accountId },
++      data: { isBlocked: false },
++    });
++  }
++}
++
++export const accountManager = new AccountManager();
+\ No newline at end of file
+diff --git a/backend/src/services/oauthPkce.ts b/backend/src/services/oauthPkce.ts
+new file mode 100644
+index 0000000..9d94f96
+--- /dev/null
++++ b/backend/src/services/oauthPkce.ts
+@@ -0,0 +1,20 @@
++import { createHash, randomBytes } from 'node:crypto';
++
++const VERIFIER_PATTERN = /^[A-Za-z0-9._~-]{43,128}$/;
++
++export type PkcePair = {
++  verifier: string;
++  challenge: string;
++};
++
++export function createPkcePair(): PkcePair {
++  const verifier = randomBytes(32).toString('base64url');
++  return { verifier, challenge: createPkceChallenge(verifier) };
++}
++
++export function createPkceChallenge(verifier: string): string {
++  if (!VERIFIER_PATTERN.test(verifier)) {
++    throw new Error('Invalid PKCE code verifier.');
++  }
++  return createHash('sha256').update(verifier, 'ascii').digest('base64url');
++}
+\ No newline at end of file
+diff --git a/backend/src/services/providerTransferPolicy.ts b/backend/src/services/providerTransferPolicy.ts
+new file mode 100644
+index 0000000..14e646f
+--- /dev/null
++++ b/backend/src/services/providerTransferPolicy.ts
+@@ -0,0 +1,44 @@
++export type UploadMode = 'simple' | 'multipart' | 'direct';
++
++/**
++ * Only capabilities verified in the current integration are enabled here.
++ * Cross-provider copy is deliberately false until a provider API combination
++ * is implemented and tested; files must never be sent to an unverified route.
++ */
++export const providerTransferPolicy = {
++  GDRIVE: { browserResumableUpload: true, providerSideCopy: false },
++  DRIME: { browserResumableUpload: false, providerSideCopy: false },
++  PCLOUD: { browserResumableUpload: false, providerSideCopy: false },
++  MEGA: { browserResumableUpload: false, providerSideCopy: false },
++} as const;
++
++export type SupportedProvider = keyof typeof providerTransferPolicy;
++
++function hasProviderPolicy(provider: string): provider is SupportedProvider {
++  return Object.prototype.hasOwnProperty.call(providerTransferPolicy, provider);
++}
++
++export function supportsBrowserResumableUpload(provider: string): boolean {
++  return hasProviderPolicy(provider)
++    && providerTransferPolicy[provider].browserResumableUpload;
++}
++
++export function selectUploadMode(
++  provider: string,
++  size: number,
++  simpleThreshold: number,
++): UploadMode {
++  if (!Number.isSafeInteger(size) || size < 0) {
++    throw new Error('Upload size must be a non-negative safe integer.');
++  }
++  if (!Number.isSafeInteger(simpleThreshold) || simpleThreshold <= 0) {
++    throw new Error('Simple upload threshold must be a positive safe integer.');
++  }
++  if (!hasProviderPolicy(provider)) {
++    throw new Error(`No transfer policy is defined for provider ${provider}.`);
++  }
++  if (size >= simpleThreshold && supportsBrowserResumableUpload(provider)) {
++    return 'direct';
++  }
++  return size < simpleThreshold ? 'simple' : 'multipart';
++}
+\ No newline at end of file
+diff --git a/backend/src/services/providers/gdrive.ts b/backend/src/services/providers/gdrive.ts
+index 5822809..d8d929d 100644
+--- a/backend/src/services/providers/gdrive.ts
++++ b/backend/src/services/providers/gdrive.ts
+@@ -4,8 +4,8 @@ const FIELDS='id,name,mimeType,size,parents,modifiedTime,createdTime,hasThumbnai
+ const tokens=new Map<string,{t:string;exp:number}>();const roots=new Map<string,string>();
+ const sleep=(ms:number)=>new Promise(r=>setTimeout(r,ms));
+ export const googleRedirect=()=>`${env.API_PUBLIC_URL.replace(/\/$/,'')}/api/clouds/google/callback`;
+-export function googleAuthUrl(state:string){const p=new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID||'',redirect_uri:googleRedirect(),response_type:'code',scope:'openid email https://www.googleapis.com/auth/drive',access_type:'offline',prompt:'consent select_account',include_granted_scopes:'true',state});return `https://accounts.google.com/o/oauth2/v2/auth?${p}`;}
+-export async function googleExchange(code:string){const {data}=await axios.post('https://oauth2.googleapis.com/token',new URLSearchParams({code,client_id:env.GOOGLE_CLIENT_ID||'',client_secret:env.GOOGLE_CLIENT_SECRET||'',redirect_uri:googleRedirect(),grant_type:'authorization_code'}),{timeout:20000});
++export function googleAuthUrl(state:string,codeChallenge?:string){const p=new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID||'',redirect_uri:googleRedirect(),response_type:'code',scope:'openid email https://www.googleapis.com/auth/drive',access_type:'offline',prompt:'consent select_account',include_granted_scopes:'true',state,...(codeChallenge?{code_challenge:codeChallenge,code_challenge_method:'S256'}:{})});return `https://accounts.google.com/o/oauth2/v2/auth?${p}`;}
++export async function googleExchange(code:string,codeVerifier?:string){const {data}=await axios.post('https://oauth2.googleapis.com/token',new URLSearchParams({code,client_id:env.GOOGLE_CLIENT_ID||'',client_secret:env.GOOGLE_CLIENT_SECRET||'',redirect_uri:googleRedirect(),grant_type:'authorization_code',...(codeVerifier?{code_verifier:codeVerifier}:{})}),{timeout:20000});
+  const u=(await axios.get('https://openidconnect.googleapis.com/v1/userinfo',{headers:{Authorization:`Bearer ${data.access_token}`},timeout:20000})).data;return{refresh_token:data.refresh_token as string|undefined,access_token:data.access_token as string,expires_in:Number(data.expires_in||3600),email:String(u.email||''),name:String(u.name||u.email||'Google Drive')};}
+ /** Convierte errores de Google: sin espacio → CapacityError; token revocado → CredentialsError. */
+ function mapErr(e:any):never{const d=e?.response?.data;const reason=d?.error?.errors?.[0]?.reason||d?.error?.status||'';const s=e?.response?.status;
+diff --git a/backend/src/services/reservationLedger.ts b/backend/src/services/reservationLedger.ts
+new file mode 100644
+index 0000000..6a637b2
+--- /dev/null
++++ b/backend/src/services/reservationLedger.ts
+@@ -0,0 +1,158 @@
++import { randomUUID } from 'node:crypto';
++
++export type ReservationRequest = {
++  id: string;
++  accountId: string;
++  bytes: bigint;
++};
++
++type Reservation = ReservationRequest & {
++  expiresAt: number;
++};
++
++/**
++ * Process-local reservation leases. Releases are keyed by lease ID, so a
++ * repeated cleanup cannot accidentally release another upload's bytes.
++ */
++export class ReservationLedger {
++  private readonly leases = new Map<string, Reservation>();
++  private readonly totals = new Map<string, bigint>();
++
++  constructor(
++    private readonly ttlMs = 6 * 60 * 60 * 1000,
++    private readonly now: () => number = Date.now,
++    private readonly createId: () => string = randomUUID,
++  ) {
++    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
++      throw new Error('Reservation TTL must be a positive finite number.');
++    }
++  }
++
++  reserve(accountId: string, bytes: bigint, id = this.createId()): string {
++    this.expire();
++    this.validate(accountId, bytes, id);
++
++    const current = this.leases.get(id);
++    if (current) {
++      if (current.accountId !== accountId || current.bytes !== bytes) {
++        throw new Error(`Reservation lease conflict: ${id}`);
++      }
++      current.expiresAt = this.now() + this.ttlMs;
++      return id;
++    }
++
++    this.insert({ id, accountId, bytes });
++    return id;
++  }
++
++  reserveIfWithin(
++    accountId: string,
++    bytes: bigint,
++    maximumReserved: bigint,
++    id = this.createId(),
++  ): string | null {
++    this.expire();
++    this.validate(accountId, bytes, id);
++    if (maximumReserved < 0n) throw new Error('Reservation cap cannot be negative.');
++
++    const current = this.leases.get(id);
++    if (current) {
++      if (current.accountId !== accountId || current.bytes !== bytes) {
++        throw new Error(`Reservation lease conflict: ${id}`);
++      }
++      current.expiresAt = this.now() + this.ttlMs;
++      return id;
++    }
++
++    if (this.reserved(accountId) + bytes > maximumReserved) return null;
++    this.insert({ id, accountId, bytes });
++    return id;
++  }
++
++  reserveBatchIfWithin(
++    requests: ReservationRequest[],
++    maximumReservedByAccount: ReadonlyMap<string, bigint>,
++  ): boolean {
++    this.expire();
++
++    const requestedByAccount = new Map<string, bigint>();
++    const requestIds = new Set<string>();
++    for (const request of requests) {
++      this.validate(request.accountId, request.bytes, request.id);
++      if (requestIds.has(request.id)) throw new Error(`Duplicate reservation lease: ${request.id}`);
++      requestIds.add(request.id);
++
++      const current = this.leases.get(request.id);
++      if (current && (current.accountId !== request.accountId || current.bytes !== request.bytes)) {
++        throw new Error(`Reservation lease conflict: ${request.id}`);
++      }
++      if (!current) {
++        requestedByAccount.set(
++          request.accountId,
++          (requestedByAccount.get(request.accountId) || 0n) + request.bytes,
++        );
++      }
++    }
++
++    for (const [accountId, requested] of requestedByAccount) {
++      const cap = maximumReservedByAccount.get(accountId);
++      if (cap === undefined || cap < 0n || this.reserved(accountId) + requested > cap) return false;
++    }
++
++    for (const request of requests) this.reserve(request.accountId, request.bytes, request.id);
++    return true;
++  }
++
++  renew(id: string): boolean {
++    this.expire();
++    const lease = this.leases.get(id);
++    if (!lease) return false;
++    lease.expiresAt = this.now() + this.ttlMs;
++    return true;
++  }
++
++  release(id: string): boolean {
++    const lease = this.leases.get(id);
++    if (!lease) return false;
++    this.leases.delete(id);
++    const remaining = (this.totals.get(lease.accountId) || 0n) - lease.bytes;
++    if (remaining > 0n) this.totals.set(lease.accountId, remaining);
++    else this.totals.delete(lease.accountId);
++    return true;
++  }
++
++  reserved(accountId: string): bigint {
++    this.expire();
++    return this.totals.get(accountId) || 0n;
++  }
++
++  releaseExpired(): number {
++    return this.expire();
++  }
++
++  private insert(request: ReservationRequest): void {
++    this.leases.set(request.id, {
++      ...request,
++      expiresAt: this.now() + this.ttlMs,
++    });
++    this.totals.set(
++      request.accountId,
++      (this.totals.get(request.accountId) || 0n) + request.bytes,
++    );
++  }
++
++  private validate(accountId: string, bytes: bigint, id: string): void {
++    if (!accountId.trim()) throw new Error('Reservation account ID is required.');
++    if (bytes < 0n) throw new Error('Reservation bytes cannot be negative.');
++    if (!id.trim()) throw new Error('Reservation lease ID is required.');
++  }
++
++  private expire(): number {
++    const now = this.now();
++    let released = 0;
++    for (const [id, lease] of this.leases) {
++      if (lease.expiresAt <= now && this.release(id)) released += 1;
++    }
++    return released;
++  }
++}
+\ No newline at end of file
+diff --git a/backend/src/services/uploadOrchestrator.ts b/backend/src/services/uploadOrchestrator.ts
+index 5a42761..ad466a9 100644
+--- a/backend/src/services/uploadOrchestrator.ts
++++ b/backend/src/services/uploadOrchestrator.ts
+@@ -1,7 +1,92 @@
+-import type {FileType} from '@prisma/client';import {prisma} from '../lib.js';import {accountManager} from './accountManager.js';import {isCapacityError,DrimeFile} from './drimeClient.js';import {detectType} from '../workers/syncAccount.js';import {driverFor,Driver,PART} from './providers/index.js';
+-const SIMPLE=5*1024*1024;
+-function fileType(mime:string,name=''):FileType{return detectType({name,mime}) as FileType;}
+-async function upload(d:Driver,data:Buffer,name:string,mime:string){if(data.length<SIMPLE)return d.uploadSimple(data,name,mime,null);const s=await d.begin(name,mime,data.length,null);const parts:{PartNumber:number;ETag:string}[]=[];
+- try{for(let i=0,n=1;i<data.length;i+=PART,n++)parts.push({PartNumber:n,ETag:await d.put(s,n,data.subarray(i,i+PART))});return await d.finish(s,parts,name,mime,data.length,null);}catch(e){await d.abort(s);throw e;}}
+-export async function orchestrateUpload(userId:string,data:Buffer,name:string,mime:string){const failed:string[]=[];while(true){const account=await accountManager.selectBestAccount(userId,BigInt(data.length),failed);try{const remote=await upload(driverFor(account),data,name,mime);return persist(account.id,remote,name,mime,data.length);}catch(e){if(!isCapacityError(e))throw e;await accountManager.block(account.id);failed.push(account.id);}}}
+-async function persist(accountId:string,r:DrimeFile,name:string,mime:string,size:number){return prisma.file.upsert({where:{accountId_drimeFileId:{accountId,drimeFileId:r.id}},create:{accountId,drimeFileId:r.id,fileName:r.name||name,mimeType:r.mimeType||mime,fileType:fileType(r.mimeType||mime,r.name||name),extension:(r.name||name).includes('.')?(r.name||name).split('.').pop():null,size:BigInt(r.size||size),folderPath:'/',thumbnailUrl:r.thumbnailUrl,downloadUrl:r.downloadUrl,uploadedAt:new Date(r.createdAt||Date.now())},update:{fileName:r.name||name,size:BigInt(r.size||size),thumbnailUrl:r.thumbnailUrl,downloadUrl:r.downloadUrl},include:{tags:{include:{tag:true}},account:{select:{id:true,name:true}}}});}
++import type { FileType } from "@prisma/client";
++import { randomUUID } from "node:crypto";
++import { prisma } from "../lib.js";
++import { accountManager } from "./accountManager.js";
++import { isCapacityError, DrimeFile } from "./drimeClient.js";
++import { detectType } from "../workers/syncAccount.js";
++import { driverFor, Driver, PART } from "./providers/index.js";
++const SIMPLE = 5 * 1024 * 1024;
++function fileType(mime: string, name = ""): FileType {
++  return detectType({ name, mime }) as FileType;
++}
++async function upload(d: Driver, data: Buffer, name: string, mime: string) {
++  if (data.length < SIMPLE) return d.uploadSimple(data, name, mime, null);
++  const s = await d.begin(name, mime, data.length, null);
++  const parts: { PartNumber: number; ETag: string }[] = [];
++  try {
++    for (let i = 0, n = 1; i < data.length; i += PART, n++)
++      parts.push({
++        PartNumber: n,
++        ETag: await d.put(s, n, data.subarray(i, i + PART)),
++      });
++    return await d.finish(s, parts, name, mime, data.length, null);
++  } catch (e) {
++    try {
++      await d.abort(s);
++    } catch {}
++    throw e;
++  }
++}
++export async function orchestrateUpload(
++  userId: string,
++  data: Buffer,
++  name: string,
++  mime: string,
++) {
++  const failed: string[] = [];
++  while (true) {
++    const reservationId = randomUUID();
++    const account = await accountManager.selectAndReserveBestAccount(
++      userId,
++      BigInt(data.length),
++      reservationId,
++      failed,
++    );
++    try {
++      const remote = await upload(driverFor(account), data, name, mime);
++      return await persist(account.id, remote, name, mime, data.length);
++    } catch (e) {
++      if (!isCapacityError(e)) throw e;
++      await accountManager.block(account.id);
++      failed.push(account.id);
++    } finally {
++      accountManager.release(reservationId);
++    }
++  }
++}
++async function persist(
++  accountId: string,
++  r: DrimeFile,
++  name: string,
++  mime: string,
++  size: number,
++) {
++  return prisma.file.upsert({
++    where: { accountId_drimeFileId: { accountId, drimeFileId: r.id } },
++    create: {
++      accountId,
++      drimeFileId: r.id,
++      fileName: r.name || name,
++      mimeType: r.mimeType || mime,
++      fileType: fileType(r.mimeType || mime, r.name || name),
++      extension: (r.name || name).includes(".")
++        ? (r.name || name).split(".").pop()
++        : null,
++      size: BigInt(r.size || size),
++      folderPath: "/",
++      thumbnailUrl: r.thumbnailUrl,
++      downloadUrl: r.downloadUrl,
++      uploadedAt: new Date(r.createdAt || Date.now()),
++    },
++    update: {
++      fileName: r.name || name,
++      size: BigInt(r.size || size),
++      thumbnailUrl: r.thumbnailUrl,
++      downloadUrl: r.downloadUrl,
++    },
++    include: {
++      tags: { include: { tag: true } },
++      account: { select: { id: true, name: true } },
++    },
++  });
++}
+diff --git a/backend/tests/oauthPkce.test.ts b/backend/tests/oauthPkce.test.ts
+new file mode 100644
+index 0000000..1197196
+--- /dev/null
++++ b/backend/tests/oauthPkce.test.ts
+@@ -0,0 +1,18 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createPkceChallenge, createPkcePair } from '../src/services/oauthPkce.js';
++
++test('PKCE pairs use a high-entropy verifier and S256-compatible challenge', () => {
++  const first = createPkcePair();
++  const second = createPkcePair();
++  assert.match(first.verifier, /^[A-Za-z0-9._~-]{43,128}$/);
++  assert.match(first.challenge, /^[A-Za-z0-9_-]{43}$/);
++  assert.notEqual(first.verifier, second.verifier);
++  assert.equal(first.challenge, createPkceChallenge(first.verifier));
++});
++
++test('invalid PKCE verifiers are rejected', () => {
++  assert.throws(() => createPkceChallenge('short'));
++  assert.throws(() => createPkceChallenge('v'.repeat(129)));
++  assert.throws(() => createPkceChallenge('x'.repeat(42) + '+'));
++});
+\ No newline at end of file
+diff --git a/backend/tests/providerTransferPolicy.test.ts b/backend/tests/providerTransferPolicy.test.ts
+new file mode 100644
+index 0000000..ebc3c8a
+--- /dev/null
++++ b/backend/tests/providerTransferPolicy.test.ts
+@@ -0,0 +1,31 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {
++  providerTransferPolicy,
++  selectUploadMode,
++  supportsBrowserResumableUpload,
++} from '../src/services/providerTransferPolicy.js';
++
++const threshold = 5 * 1024 * 1024;
++
++test('only the verified Google Drive flow is enabled for browser resumable uploads', () => {
++  assert.equal(supportsBrowserResumableUpload('GDRIVE'), true);
++  assert.equal(supportsBrowserResumableUpload('DRIME'), false);
++  assert.equal(supportsBrowserResumableUpload('unknown-provider'), false);
++  assert.equal(supportsBrowserResumableUpload('toString'), false);
++  assert.equal(providerTransferPolicy.GDRIVE.providerSideCopy, false);
++});
++
++test('upload mode is selected from provider capability and size', () => {
++  assert.equal(selectUploadMode('GDRIVE', threshold, threshold), 'direct');
++  assert.equal(selectUploadMode('GDRIVE', threshold - 1, threshold), 'simple');
++  assert.equal(selectUploadMode('DRIME', threshold, threshold), 'multipart');
++  assert.equal(selectUploadMode('MEGA', 0, threshold), 'simple');
++});
++
++test('unknown providers and invalid sizes fail closed', () => {
++  assert.throws(() => selectUploadMode('UNVERIFIED', 1, threshold));
++  assert.throws(() => selectUploadMode('toString', 1, threshold));
++  assert.throws(() => selectUploadMode('GDRIVE', -1, threshold));
++  assert.throws(() => selectUploadMode('GDRIVE', 1, 0));
++});
+\ No newline at end of file
+diff --git a/backend/tests/reservationLedger.test.ts b/backend/tests/reservationLedger.test.ts
+new file mode 100644
+index 0000000..d0654e1
+--- /dev/null
++++ b/backend/tests/reservationLedger.test.ts
+@@ -0,0 +1,77 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import { ReservationLedger } from '../src/services/reservationLedger.js';
++
++test('release is idempotent and cannot release another upload reservation', () => {
++  const ledger = new ReservationLedger();
++  ledger.reserve('account-a', 10n, 'upload-a');
++  ledger.reserve('account-a', 20n, 'upload-b');
++
++  assert.equal(ledger.reserved('account-a'), 30n);
++  assert.equal(ledger.release('upload-a'), true);
++  assert.equal(ledger.release('upload-a'), false);
++  assert.equal(ledger.reserved('account-a'), 20n);
++  assert.equal(ledger.release('upload-b'), true);
++  assert.equal(ledger.reserved('account-a'), 0n);
++});
++
++test('expired leases stop counting toward available capacity', () => {
++  let now = 1_000;
++  const ledger = new ReservationLedger(100, () => now, () => 'generated-id');
++  ledger.reserve('account-a', 25n, 'upload-a');
++
++  now += 99;
++  assert.equal(ledger.reserved('account-a'), 25n);
++  assert.equal(ledger.renew('upload-a'), true);
++  now += 99;
++  assert.equal(ledger.reserved('account-a'), 25n);
++  now += 2;
++  assert.equal(ledger.reserved('account-a'), 0n);
++  assert.equal(ledger.renew('upload-a'), false);
++});
++
++test('batch reservation validates caps atomically across accounts', () => {
++  const ledger = new ReservationLedger();
++  ledger.reserve('account-a', 70n, 'existing');
++
++  const accepted = ledger.reserveBatchIfWithin(
++    [
++      { id: 'new-a', accountId: 'account-a', bytes: 31n },
++      { id: 'new-b', accountId: 'account-b', bytes: 20n },
++    ],
++    new Map([
++      ['account-a', 100n],
++      ['account-b', 50n],
++    ]),
++  );
++
++  assert.equal(accepted, false);
++  assert.equal(ledger.reserved('account-a'), 70n);
++  assert.equal(ledger.reserved('account-b'), 0n);
++});
++
++test('batch reservation commits all leases when every cap fits', () => {
++  const ledger = new ReservationLedger();
++  const accepted = ledger.reserveBatchIfWithin(
++    [
++      { id: 'new-a', accountId: 'account-a', bytes: 70n },
++      { id: 'new-b', accountId: 'account-a', bytes: 20n },
++      { id: 'new-c', accountId: 'account-b', bytes: 10n },
++    ],
++    new Map([
++      ['account-a', 100n],
++      ['account-b', 10n],
++    ]),
++  );
++
++  assert.equal(accepted, true);
++  assert.equal(ledger.reserved('account-a'), 90n);
++  assert.equal(ledger.reserved('account-b'), 10n);
++});
++
++test('reusing a lease id with different bytes is rejected', () => {
++  const ledger = new ReservationLedger();
++  ledger.reserve('account-a', 10n, 'upload-a');
++  assert.throws(() => ledger.reserve('account-a', 11n, 'upload-a'), /lease conflict/iu);
++  assert.throws(() => ledger.reserve('account-a', -1n, 'upload-b'), /cannot be negative/iu);
++});
+\ No newline at end of file
+diff --git a/frontend/package.json b/frontend/package.json
+index 3d91564..a47c59f 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -5,7 +5,8 @@
+   "scripts": {
+     "dev": "vite",
+     "build": "tsc -b && vite build",
+-    "typecheck": "tsc --noEmit"
++    "typecheck": "tsc --noEmit",
++    "test": "tsx --test tests/*.test.ts"
+   },
+   "dependencies": {
+     "@headlessui/react": "^2.2.0",
+diff --git a/frontend/src/components/UploadPanel.tsx b/frontend/src/components/UploadPanel.tsx
+index bc20a90..4f1719e 100644
+--- a/frontend/src/components/UploadPanel.tsx
++++ b/frontend/src/components/UploadPanel.tsx
+@@ -43,6 +43,7 @@ export function UploadPanel() {
+             </div>
+             {upload.status === 'uploading' && <div className="mt-1.5 h-1.5 rounded-full bg-white/10" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={upload.progress} aria-label={`Subida de ${upload.name}`}><div className="h-full rounded-full bg-vault-primary transition-[width]" style={{ width: `${upload.progress}%` }}/></div>}
+             {upload.error && <p className="mt-1 text-xs leading-5 text-amber-200/80">{upload.error}</p>}
++            {upload.retryAt && upload.status === 'paused' && <p className="mt-1 text-xs text-vault-muted">Próximo intento: {new Date(upload.retryAt).toLocaleTimeString()}</p>}
+           </article>
+         ))}
+       </div>
+diff --git a/frontend/src/hooks/useUpload.ts b/frontend/src/hooks/useUpload.ts
+index f9a06cc..4a4a032 100644
+--- a/frontend/src/hooks/useUpload.ts
++++ b/frontend/src/hooks/useUpload.ts
+@@ -4,6 +4,7 @@ import { api } from '../services/api';
+ import { useUI } from '../store';
+ import { errorMessage } from '../lib/format';
+ import { listUploadTasks, removeUploadTask, saveUploadTask, type PersistedUpload } from '../lib/uploadQueue';
++import { isQuotaRetry, retryDelayMs } from '../lib/uploadRetry';
+ 
+ export type UploadItem = { file: File; dir: string };
+ type UploadInput = FileList | File[] | UploadItem[] | AsyncIterable<UploadItem>;
+@@ -19,6 +20,7 @@ const activeTasks = new Set<string>();
+ const activeControllers = new Map<string, AbortController>();
+ const activeSessions = new Map<string, string>();
+ const cancelledBeforeStart = new Set<string>();
++const retryTimers = new Map<string, number>();
+ const MAX_PERSISTED_FILE_SIZE = 512 * 1024 * 1024;
+ const persistUploadTask = async (task: PersistedUpload) => {
+   if (task.file.size > MAX_PERSISTED_FILE_SIZE) return;
+@@ -29,14 +31,23 @@ const CONTROL_REQUEST_TIMEOUT_MS = 60 * 1000;
+ const PROGRESS_INTERVAL = 180;
+ const DIRECT_CHUNK_SIZE = 32 * 1024 * 1024;
+ 
+-async function retry<T>(fn: () => Promise<T>, times = 2, signal?: AbortSignal): Promise<T> {
++async function retry<T>(
++  fn: () => Promise<T>,
++  times = 2,
++  signal?: AbortSignal,
++  onRetry?: (error: unknown, delay: number) => Promise<void>,
++  onReady?: () => Promise<void>,
++): Promise<T> {
+   for (let i = 0; ; i += 1) {
+     try { return await fn(); }
+     catch (e: any) {
+       if (signal?.aborted) throw e;
+       const status = e?.response?.status;
+       if (i >= times || (status && status < 500 && status !== 429 && status !== 408)) throw e;
+-      await sleep(1000 * 2 ** i, signal);
++      const delay = retryDelayMs(e, i);
++      await onRetry?.(e, delay);
++      await sleep(delay, signal);
++      await onReady?.();
+     }
+   }
+ }
+@@ -65,7 +76,11 @@ function drivePut(url: string, body: Blob | null, contentRange: string, mime: st
+         resolve({ done: true, offset: null });
+       } else {
+         const error: any = new Error(`Google Drive respondió ${xhr.status}: ${xhr.responseText || 'falló la carga'}`);
+-        error.response = { status: xhr.status, data: { message: xhr.responseText } };
++        error.response = {
++          status: xhr.status,
++          data: { message: xhr.responseText },
++          headers: { 'retry-after': xhr.getResponseHeader('Retry-After') || undefined },
++        };
+         if (xhr.status === 404) error.code = 'DIRECT_SESSION_EXPIRED';
+         reject(error);
+       }
+@@ -159,7 +174,13 @@ async function completeDirectUpload(task: PersistedUpload, signal?: AbortSignal)
+   throw error;
+ }
+ 
+-async function uploadDirectFile(task: PersistedUpload, onProgress: (progress: number) => void, signal?: AbortSignal): Promise<void> {
++async function uploadDirectFile(
++  task: PersistedUpload,
++  onProgress: (progress: number) => void,
++  signal?: AbortSignal,
++  onRetry?: (error: unknown, delay: number) => Promise<void>,
++  onReady?: () => Promise<void>,
++): Promise<void> {
+   const url = task.directUploadUrl;
+   if (!url) throw new Error('Falta la sesión directa de Google Drive; vuelve a iniciar la carga.');
+   let offset = await driveOffset(task, task.file.size, task.directOffset || 0, signal);
+@@ -183,8 +204,11 @@ async function uploadDirectFile(task: PersistedUpload, onProgress: (progress: nu
+     } catch (error: any) {
+       if (signal?.aborted || error?.code === 'DIRECT_SESSION_EXPIRED') throw error;
+       if (failures >= 4) throw error;
++      const delay = retryDelayMs(error, failures);
++      await onRetry?.(error, delay);
+       failures += 1;
+-      await sleep(1000 * 2 ** (failures - 1), signal);
++      await sleep(delay, signal);
++      await onReady?.();
+       offset = await driveOffset(task, task.file.size, offset, signal);
+       if (offset >= task.file.size) break;
+     }
+@@ -258,10 +282,13 @@ function invalidateFiles(queryClient: ReturnType<typeof useQueryClient>) {
+ async function runTask(
+   task: PersistedUpload,
+   queryClient: ReturnType<typeof useQueryClient>,
+-  setUpload: (u: { id: string; name: string; progress: number; status: 'uploading' | 'paused' | 'done' | 'error'; error?: string; phase?: 'preparing' | 'sending' }) => void,
++  setUpload: (u: { id: string; name: string; progress: number; status: 'uploading' | 'paused' | 'done' | 'error'; error?: string; phase?: 'preparing' | 'sending'; retryAt?: number }) => void,
+ ) {
+   if (cancelledBeforeStart.delete(task.id)) return false;
+   if (activeTasks.has(task.id)) return false;
++  const pendingTimer = retryTimers.get(task.id);
++  if (pendingTimer) window.clearTimeout(pendingTimer);
++  retryTimers.delete(task.id);
+   activeTasks.add(task.id);
+   const controller = new AbortController();
+   activeControllers.set(task.id, controller);
+@@ -270,6 +297,25 @@ async function runTask(
+   let lastProgressAt = 0;
+   let lastProgress = 0;
+   let displayAccount = '';
++  let scheduleAt: number | undefined;
++  const displayName = () => displayAccount ? `${task.name} → ${displayAccount}` : task.name;
++  const reportRetry = async (error: unknown, delay: number) => {
++    task.retryAttempts = (task.retryAttempts || 0) + 1;
++    task.retryAt = Date.now() + delay;
++    task.state = 'paused';
++    task.error = isQuotaRetry(error)
++      ? 'El proveedor indicó límite o saturación; se respetará la espera antes de reintentar.'
++      : 'Error temporal de conexión; reintento automático en curso.';
++    await persistUploadTask(task);
++    setUpload({ id: task.id, name: displayName(), progress: lastProgress, status: 'paused', error: task.error, retryAt: task.retryAt });
++  };
++  const clearRetry = async () => {
++    task.retryAt = undefined;
++    task.state = 'queued';
++    task.error = undefined;
++    await persistUploadTask(task);
++    setUpload({ id: task.id, name: displayName(), progress: lastProgress, status: 'uploading', phase: 'sending' });
++  };
+   const setProgress = (progress: number, force = false) => {
+     const now = Date.now();
+     if (!force && now - lastProgressAt < PROGRESS_INTERVAL && progress < 100) {
+@@ -336,7 +382,7 @@ async function runTask(
+         path: [task.basePath === '/' ? '' : task.basePath, task.dir].filter(Boolean).join('/') || '/',
+         batch: task.batch,
+         accountId: task.targetId || undefined,
+-      }, { signal, timeout: CONTROL_REQUEST_TIMEOUT_MS }), 2, signal)).data;
++      }, { signal, timeout: CONTROL_REQUEST_TIMEOUT_MS }), 2, signal, reportRetry, clearRetry)).data;
+       task.sessionId = status.id;
+       activeSessions.set(task.id, status.id);
+       task.mode = status.mode;
+@@ -364,7 +410,7 @@ async function runTask(
+     if (task.mode === 'direct') {
+       if (!task.accountId) throw new Error('No se identificó la cuenta de Google Drive para completar la carga.');
+       setUpload({ id: task.id, name: displayAccount ? `${task.name} → ${displayAccount}` : task.name, progress: lastProgress, status: 'uploading', phase: 'sending' });
+-      await uploadDirectFile(task, progress => setProgress(Math.min(99, Math.round(progress * 100) / 100)), signal);
++      await uploadDirectFile(task, progress => setProgress(Math.min(99, Math.round(progress * 100) / 100)), signal, reportRetry, clearRetry);
+       await completeDirectUpload(task, signal);
+     } else if (task.mode === 'simple') {
+       // A short file-picker/app interruption does not force a restart; send again only if the server confirms no active request.
+@@ -386,7 +432,7 @@ async function runTask(
+         signal,
+         timeout: UPLOAD_REQUEST_TIMEOUT_MS,
+         onUploadProgress: event => setProgress(Math.min(99, Math.round((event.loaded * 100 / (event.total || task.file.size || 1)) * 100) / 100)),
+-      }), 2, signal);
++      }), 2, signal, reportRetry, clearRetry);
+     } else {
+       const size = task.partSize || 8 * 1024 * 1024;
+       const totalParts = task.parts || Math.max(1, Math.ceil(task.file.size / size));
+@@ -403,16 +449,18 @@ async function runTask(
+           signal,
+           timeout: UPLOAD_REQUEST_TIMEOUT_MS,
+           onUploadProgress: event => setProgress(Math.min(99, Math.round(((sentBefore + event.loaded) * 100 / (task.file.size || 1)) * 100) / 100)),
+-        }), 2, signal);
++        }), 2, signal, reportRetry, clearRetry);
+         sentBefore += chunk.size;
+         complete.add(part);
+         task.completedParts = [...complete];
+         task.state = 'queued';
+         await persistUploadTask(task);
+       }
+-      await retry(() => api.post(`/uploads/${task.sessionId}/complete`, {}, { signal, timeout: CONTROL_REQUEST_TIMEOUT_MS }), 2, signal);
++      await retry(() => api.post(`/uploads/${task.sessionId}/complete`, {}, { signal, timeout: CONTROL_REQUEST_TIMEOUT_MS }), 2, signal, reportRetry, clearRetry);
+     }
+ 
++    task.retryAt = undefined;
++    task.retryAttempts = 0;
+     await removeUploadTask(task.id).catch(() => {});
+     setUpload({ id: task.id, name: displayAccount ? `${task.name} → ${displayAccount}` : task.name, progress: 100, status: 'done' });
+     invalidateFiles(queryClient);
+@@ -470,8 +518,21 @@ async function runTask(
+     }
+     const message = errorMessage(error);
+     const state = isTemporaryFailure(error) ? 'paused' : 'error';
+-    await setTaskState(state, message);
+-    setUpload({ id: task.id, name: displayAccount ? `${task.name} → ${displayAccount}` : task.name, progress: lastProgress, status: state, error: message });
++    if (state === 'paused') {
++      const delay = retryDelayMs(error, task.retryAttempts || 0);
++      task.retryAt = Date.now() + delay;
++      task.retryAttempts = (task.retryAttempts || 0) + 1;
++      task.state = state;
++      task.error = isQuotaRetry(error)
++        ? `${message} Se reintentará automáticamente tras la espera indicada por el proveedor.`
++        : `${message} Se reintentará automáticamente.`;
++      scheduleAt = task.retryAt;
++      await persistUploadTask(task);
++      setUpload({ id: task.id, name: displayName(), progress: lastProgress, status: state, error: task.error, retryAt: task.retryAt });
++    } else {
++      await setTaskState(state, message);
++      setUpload({ id: task.id, name: displayName(), progress: lastProgress, status: state, error: message });
++    }
+     return false;
+   } finally {
+     activeTasks.delete(task.id);
+@@ -481,10 +542,35 @@ async function runTask(
+     } else {
+       activeSessions.delete(task.id);
+     }
++    if (scheduleAt && !cancelledBeforeStart.has(task.id)) {
++      scheduleUploadRetry(task, scheduleAt, queryClient, setUpload);
++    }
+   }
+ }
+ 
++function scheduleUploadRetry(
++  task: PersistedUpload,
++  retryAt: number,
++  queryClient: ReturnType<typeof useQueryClient>,
++  setUpload: Parameters<typeof runTask>[2],
++) {
++  const existing = retryTimers.get(task.id);
++  if (existing) window.clearTimeout(existing);
++  const timer = window.setTimeout(() => {
++    retryTimers.delete(task.id);
++    if (cancelledBeforeStart.has(task.id)) return;
++    task.retryAt = undefined;
++    task.state = 'queued';
++    task.error = undefined;
++    void persistUploadTask(task).finally(() => { void runTask(task, queryClient, setUpload); });
++  }, Math.max(0, retryAt - Date.now()));
++  retryTimers.set(task.id, timer);
++}
++
+ export async function cancelUploadTask(id: string): Promise<void> {
++  const timer = retryTimers.get(id);
++  if (timer) window.clearTimeout(timer);
++  retryTimers.delete(id);
+   const upload = useUI.getState().uploads.find(item => item.id === id);
+   const controller = activeControllers.get(id);
+   const sessionId = activeSessions.get(id);
+@@ -600,7 +686,23 @@ export function useResumePendingUploads() {
+           const progress = task.file.size ? Math.min(99, Math.round(bytesDone * 10000 / task.file.size) / 100) : 0;
+           task.state = 'paused';
+           await persistUploadTask(task);
+-          setUpload({ id: task.id, name: task.name, progress, status: 'paused', error: task.error || 'Carga pausada. Reanúdala manualmente cuando quieras.' });
++          const retryAt = task.retryAt;
++          setUpload({
++            id: task.id,
++            name: task.name,
++            progress,
++            status: 'paused',
++            error: task.error || 'Carga pausada. Reanúdala manualmente cuando quieras.',
++            retryAt,
++          });
++          if (retryAt && retryAt > Date.now()) scheduleUploadRetry(task, retryAt, queryClient, setUpload);
++          else if (retryAt && retryAt <= Date.now()) {
++            task.retryAt = undefined;
++            task.state = 'queued';
++            task.error = undefined;
++            await persistUploadTask(task);
++            void runTask(task, queryClient, setUpload);
++          }
+         }
+       } catch {
+         // Local browser storage may be disabled; ongoing uploads still work in the active session.
+@@ -609,7 +711,10 @@ export function useResumePendingUploads() {
+     void hydrateQueue();
+     const onManualResume = async () => {
+       try {
+-        const tasks = (await listUploadTasks()).filter(task => task.state === 'queued' || task.state === 'paused' || task.state === 'error');
++        const tasks = (await listUploadTasks()).filter(task =>
++          (task.state === 'queued' || task.state === 'paused' || task.state === 'error')
++          && (!task.retryAt || task.retryAt <= Date.now()),
++        );
+         if (mounted && tasks.length) await runInBatches(tasks, queryClient, setUpload);
+       } catch {}
+     };
+diff --git a/frontend/src/lib/uploadQueue.ts b/frontend/src/lib/uploadQueue.ts
+index 37179dc..e709e3d 100644
+--- a/frontend/src/lib/uploadQueue.ts
++++ b/frontend/src/lib/uploadQueue.ts
+@@ -16,6 +16,8 @@ export type PersistedUpload = {
+   parts?: number;
+   completedParts: number[];
+   sessionRestarts?: number;
++  retryAttempts?: number;
++  retryAt?: number;
+   state: 'queued' | 'paused' | 'error';
+   error?: string;
+   createdAt: number;
+diff --git a/frontend/src/lib/uploadRetry.ts b/frontend/src/lib/uploadRetry.ts
+new file mode 100644
+index 0000000..f80e51c
+--- /dev/null
++++ b/frontend/src/lib/uploadRetry.ts
+@@ -0,0 +1,47 @@
++const MAX_RETRY_DELAY_MS = 5 * 60 * 1000;
++const MIN_RETRY_DELAY_MS = 250;
++const JITTER_MS = 250;
++
++function retryAfterHeader(error: any): string | undefined {
++  const headers = error?.response?.headers;
++  const value = headers?.get?.("retry-after") ?? headers?.["retry-after"];
++  return typeof value === "string" || typeof value === "number"
++    ? String(value).trim()
++    : undefined;
++}
++
++export function retryAfterDelayMs(
++  error: unknown,
++  now = Date.now(),
++): number | undefined {
++  const raw = retryAfterHeader(error);
++  if (!raw) return undefined;
++
++  const seconds = Number(raw);
++  const delay = Number.isFinite(seconds)
++    ? seconds * 1000
++    : Date.parse(raw) - now;
++  if (!Number.isFinite(delay) || delay < 0) return undefined;
++  return Math.min(MAX_RETRY_DELAY_MS, delay);
++}
++
++export function retryDelayMs(
++  error: unknown,
++  attempt: number,
++  now = Date.now(),
++  random = Math.random,
++): number {
++  const advertised = retryAfterDelayMs(error, now);
++  const exponential = Math.min(30_000, 1_000 * 2 ** Math.max(0, attempt));
++  const base = advertised ?? exponential;
++  const jitter = Math.floor(Math.max(0, Math.min(1, random())) * JITTER_MS);
++  return Math.min(
++    MAX_RETRY_DELAY_MS,
++    Math.max(MIN_RETRY_DELAY_MS, base + jitter),
++  );
++}
++
++export function isQuotaRetry(error: unknown): boolean {
++  const status = (error as any)?.response?.status;
++  return status === 429 || status === 503;
++}
+\ No newline at end of file
+diff --git a/frontend/src/store/index.ts b/frontend/src/store/index.ts
+index 8d53d9f..7db2375 100644
+--- a/frontend/src/store/index.ts
++++ b/frontend/src/store/index.ts
+@@ -1,5 +1,5 @@
+ import {create} from 'zustand';
+ import {detectTvDisplay} from '../lib/displayMode';
+-type Upload={id:string;name:string;progress:number;status:'uploading'|'paused'|'done'|'error';error?:string;phase?:'preparing'|'sending'};
++type Upload={id:string;name:string;progress:number;status:'uploading'|'paused'|'done'|'error';error?:string;phase?:'preparing'|'sending';retryAt?:number};
+ type State={sidebar:boolean;viewer:any|null;uploads:Upload[];toggleSidebar:()=>void;setViewer:(x:any|null)=>void;setUpload:(u:Upload)=>void;clearUploads:()=>void;removeUpload:(id:string)=>void;uploadTarget:string;setUploadTarget:(id:string)=>void};
+ export const useUI=create<State>(set=>({sidebar:typeof window==='undefined'?true:detectTvDisplay()?false:window.innerWidth<768?false:localStorage.getItem('sidebar')!=='0',viewer:null,uploads:[],uploadTarget:(typeof window!=='undefined'&&localStorage.getItem('uploadTarget'))||'',setUploadTarget:id=>{try{localStorage.setItem('uploadTarget',id);}catch{}set({uploadTarget:id});},toggleSidebar:()=>set(s=>{const v=!s.sidebar;try{if(window.innerWidth>=768)localStorage.setItem('sidebar',v?'1':'0');}catch{}return{sidebar:v};}),setViewer:viewer=>set({viewer}),setUpload:u=>set(s=>({uploads:[...s.uploads.filter(x=>x.id!==u.id),u].slice(-100)})),clearUploads:()=>set(s=>({uploads:s.uploads.filter(u=>u.status==='uploading'||u.status==='paused')})),removeUpload:id=>set(s=>({uploads:s.uploads.filter(u=>u.id!==id)}))}));
+diff --git a/frontend/tests/uploadRetry.test.ts b/frontend/tests/uploadRetry.test.ts
+new file mode 100644
+index 0000000..a18e813
+--- /dev/null
++++ b/frontend/tests/uploadRetry.test.ts
+@@ -0,0 +1,30 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { isQuotaRetry, retryAfterDelayMs, retryDelayMs } from '../src/lib/uploadRetry.js';
++
++test('Retry-After in seconds is honored and capped', () => {
++  assert.equal(retryAfterDelayMs({ response: { headers: { 'retry-after': '3' } } }, 0), 3000);
++  assert.equal(
++    retryAfterDelayMs({ response: { headers: { 'retry-after': '9999' } } }, 0),
++    5 * 60 * 1000,
++  );
++});
++
++test('Retry-After HTTP dates are parsed', () => {
++  const now = Date.UTC(2026, 0, 1, 0, 0, 0);
++  assert.equal(
++    retryAfterDelayMs({ response: { headers: { 'retry-after': 'Thu, 01 Jan 2026 00:00:04 GMT' } } }, now),
++    4000,
++  );
++});
++
++test('invalid or past Retry-After falls back to exponential delay', () => {
++  assert.equal(retryDelayMs({ response: { headers: { 'retry-after': 'not a date' } } }, 2, 0, () => 0), 4000);
++  assert.equal(retryDelayMs({ response: { headers: { 'retry-after': '0' } } }, 0, 0, () => 0), 250);
++});
++
++test('quota retry classification covers throttling and temporary service saturation', () => {
++  assert.equal(isQuotaRetry({ response: { status: 429 } }), true);
++  assert.equal(isQuotaRetry({ response: { status: 503 } }), true);
++  assert.equal(isQuotaRetry({ response: { status: 500 } }), false);
++});
+\ No newline at end of file
