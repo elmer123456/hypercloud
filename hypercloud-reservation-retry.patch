@@ -38,7 +38,7 @@ diff --git a/backend/src/controllers/uploads.ts b/backend/src/controllers/upload
 index 17a22da..798b2c0 100644
 --- a/backend/src/controllers/uploads.ts
 +++ b/backend/src/controllers/uploads.ts
-@@ -1,99 +1,1043 @@
+@@ -1,99 +1,1056 @@
 -import {Router,raw} from 'express';import crypto from 'node:crypto';import {z} from 'zod';import {prisma,jsonBigInt} from '../lib.js';import {isCapacityError,DrimeFile} from '../services/drimeClient.js';import {driverById} from '../services/providers/index.js';import {accountManager,NoSpaceError,reservedOf} from '../services/accountManager.js';import {ensureFolder,cleanPath,joinPath,saveEntry} from '../services/folders.js';import {contentUrl} from '../services/streamLinks.js';
 -import {detectType} from '../workers/syncAccount.js';import {isAccountWithinPlan} from '../services/accountLimits.js';import {deleteVirtualStorage,encodeVirtualStorage,INTERNAL_PART_PREFIX,VirtualStorageManifest} from '../services/virtualStorage.js';
 -export const uploadsRouter=Router();
@@ -815,9 +815,22 @@ index 17a22da..798b2c0 100644
 +      const { client } = await clientFor(s.accountId);
 +      if (!client.verifyUploadedFile)
 +        return res.status(400).json({ error: "DIRECT_UPLOAD_UNSUPPORTED" });
++      let resultId = s.state?.result?.id;
++      if (client.directStatus) {
++        try {
++          const status = await client.directStatus(s.state);
++          if (!status.done) {
++            s.completing = false;
++            return res.status(409).json({ error: "DIRECT_UPLOAD_NOT_READY" });
++          }
++          resultId = s.state?.result?.id || resultId;
++        } catch (error: any) {
++          if (error?.code !== "DIRECT_SESSION_EXPIRED") throw error;
++        }
++      }
 +      const remote =
 +        s.remoteResult ||
-+        (await client.verifyUploadedFile(s.id, s.parentId, s.size, s.name));
++        (await client.verifyUploadedFile(s.id, s.parentId, s.size, s.name, resultId));
 +      s.remoteResult = remote;
 +      return await finish(req, res, s, remote);
 +    } catch (e: any) {
