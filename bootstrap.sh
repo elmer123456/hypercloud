@@ -465,4 +465,11 @@ if [ -f hypercloud-enterprise-beta.patch ]; then
     git apply --whitespace=nowarn hypercloud-enterprise-beta.patch
       echo "Enterprise beta and support contact applied"
       fi
+
+# Harden upload reservations, quota-aware retries, and Google OAuth with PKCE.
+if [ -f hypercloud-reservation-retry.patch ]; then
+  git apply --check --whitespace=nowarn hypercloud-reservation-retry.patch
+  git apply --whitespace=nowarn hypercloud-reservation-retry.patch
+  echo "Reservation, retry, PKCE, and transfer-policy hardening applied"
+fi
       
