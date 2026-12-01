@@ -1,0 +1,478 @@
+diff --git a/frontend/src/components/UploadPanel.tsx b/frontend/src/components/UploadPanel.tsx
+index 4f1719e..d93cb6e 100644
+--- a/frontend/src/components/UploadPanel.tsx
++++ b/frontend/src/components/UploadPanel.tsx
+@@ -1,12 +1,57 @@
++import { useEffect, useState } from 'react';
+ import { useUI } from '../store';
+-import { X, CheckCircle2, AlertCircle, Loader2, RotateCw } from 'lucide-react';
++import { X, CheckCircle2, AlertCircle, Loader2, RotateCw, Clock3 } from 'lucide-react';
+ import { cancelUploadTask } from '../hooks/useUpload';
++import {
++  estimateRemainingSeconds,
++  formatEta,
++  summarizeUploads,
++  uploadedBytesSoFar,
++} from '../lib/uploadSummary';
+ 
+ export function UploadPanel() {
+   const uploads = useUI(state => state.uploads);
+   const clear = useUI(state => state.clearUploads);
++  const [bytesPerSecond, setBytesPerSecond] = useState<number | null>(null);
++  const summary = summarizeUploads(uploads);
++  const hasSending = uploads.some(upload => upload.status === 'uploading' && upload.phase === 'sending');
++  const visibleUploads = uploads.slice(-100);
++  const etaSeconds = summary.hasUnknownRemainingSize
++    ? null
++    : estimateRemainingSeconds(summary.remainingTransferBytes, bytesPerSecond);
++
++  useEffect(() => {
++    if (!hasSending) {
++      setBytesPerSecond(null);
++      return;
++    }
++
++    let samples: { at: number; bytes: number }[] = [];
++    const sample = () => {
++      const now = Date.now();
++      const bytes = uploadedBytesSoFar(useUI.getState().uploads);
++      samples.push({ at: now, bytes });
++      samples = samples.filter(point => point.at >= now - 12_000);
++      const first = samples[0];
++      if (!first || now - first.at < 5_000 || bytes <= first.bytes) {
++        setBytesPerSecond(null);
++        return;
++      }
++      const speed = (bytes - first.bytes) / ((now - first.at) / 1_000);
++      setBytesPerSecond(Number.isFinite(speed) && speed > 0 ? speed : null);
++    };
++
++    sample();
++    const timer = window.setInterval(sample, 2_000);
++    return () => window.clearInterval(timer);
++  }, [hasSending]);
++
+   if (!uploads.length) return null;
+   const hasPaused = uploads.some(upload => upload.status === 'paused' || upload.status === 'error');
++  const countSummary = summary.scanning
++    ? `Subiendo ${summary.uploading} · en cola ${summary.queued} · faltan al menos ${summary.remaining} archivos detectados`
++    : `Subiendo ${summary.uploading} · en cola ${summary.queued} · faltan ${summary.remaining} de ${summary.total}`;
++
+   return (
+     <section aria-label="Estado de las subidas" className="glass fixed bottom-4 right-4 z-40 w-[min(24rem,calc(100vw-2rem))] rounded-2xl p-3 shadow-2xl">
+       <div className="mb-2 flex items-center justify-between gap-2">
+@@ -20,24 +65,59 @@ export function UploadPanel() {
+           <button type="button" onClick={clear} aria-label="Cerrar subidas" className="rounded-lg p-2 hover:bg-white/5"><X size={16}/></button>
+         </div>
+       </div>
++
++      <p role="status" aria-live="polite" className="mb-2 text-xs leading-5 text-vault-muted">
++        {countSummary}
++        {summary.done > 0 && ` · listos ${summary.done}`}
++        {summary.error > 0 && ` · requieren revisión ${summary.error}`}
++        {summary.scanning && ' · la carpeta aún se está explorando'}
++      </p>
++
++      {hasSending && etaSeconds !== null && <p className="mb-2 text-xs text-vault-muted">
++        Transferencia restante: {formatEta(etaSeconds)} (aprox., según la velocidad medida).
++      </p>}
++      {hasSending && etaSeconds === null && <p className="mb-2 text-xs text-vault-muted">
++        {summary.hasUnknownRemainingSize
++          ? 'Tiempo aproximado no disponible: aún falta conocer el tamaño de algunos archivos.'
++          : 'Calculando el tiempo aproximado a partir de la velocidad real de transferencia…'}
++      </p>}
++      {!hasSending && summary.finalizing > 0 && <p className="mb-2 text-xs text-vault-muted">
++        Finalizando {summary.finalizing} archivo(s) en el proveedor; el tiempo de confirmación no se puede estimar.
++      </p>}
++      {!hasSending && summary.uploading === 0 && summary.queued > 0 && <p className="mb-2 text-xs text-vault-muted">
++        En espera de turno; el tiempo se estimará cuando empiece la transferencia.
++      </p>}
++
+       <div className="max-h-64 space-y-3 overflow-auto">
+-        {uploads.map(upload => (
++        {visibleUploads.map(upload => (
+           <article key={upload.id} className="text-sm">
+             <div className="flex items-center gap-2">
+               {upload.status === 'uploading'
+                 ? <Loader2 size={14} className="animate-spin text-vault-primary" aria-hidden="true"/>
+-                : upload.status === 'done'
+-                  ? <CheckCircle2 size={14} className="text-vault-primary" aria-hidden="true"/>
+-                  : <AlertCircle size={14} className="text-amber-300" aria-hidden="true"/>}
++                : upload.status === 'queued'
++                  ? <Clock3 size={14} className="text-vault-muted" aria-hidden="true"/>
++                  : upload.status === 'done'
++                    ? <CheckCircle2 size={14} className="text-vault-primary" aria-hidden="true"/>
++                    : <AlertCircle size={14} className="text-amber-300" aria-hidden="true"/>}
+               <span className="min-w-0 flex-1 truncate">{upload.name}</span>
+               <span className="text-xs text-vault-muted">
+-                {upload.status === 'uploading' ? (upload.progress > 0 ? `${upload.progress.toFixed(2)}%` : upload.phase === 'sending' ? 'Subiendo…' : 'Preparando…') : upload.status === 'done' ? 'Listo' : upload.status === 'paused' ? 'En pausa' : 'Revisar'}
++                {upload.status === 'queued'
++                  ? 'En cola'
++                  : upload.status === 'uploading'
++                    ? upload.phase === 'finalizing'
++                      ? 'Finalizando…'
++                      : upload.progress > 0
++                        ? `${upload.progress.toFixed(2)}%`
++                        : upload.phase === 'sending' ? 'Subiendo…' : 'Preparando…'
++                    : upload.status === 'done'
++                      ? 'Listo'
++                      : upload.status === 'paused' ? 'En pausa' : 'Revisar'}
+               </span>
+               <button
+                 type="button"
+                 onClick={() => void cancelUploadTask(upload.id)}
+-                aria-label={upload.status === 'uploading' ? `Cancelar ${upload.name}` : `Quitar ${upload.name} de la cola`}
+-                title={upload.status === 'uploading' ? 'Cancelar subida' : 'Quitar de la cola'}
++                aria-label={upload.status === 'uploading' || upload.status === 'queued' ? `Cancelar ${upload.name}` : `Quitar ${upload.name} de la cola`}
++                title={upload.status === 'uploading' || upload.status === 'queued' ? 'Cancelar subida' : 'Quitar de la cola'}
+                 className="rounded-md p-1 text-vault-muted hover:bg-white/10 hover:text-white"
+               ><X size={14}/></button>
+             </div>
+@@ -47,6 +127,9 @@ export function UploadPanel() {
+           </article>
+         ))}
+       </div>
++      {uploads.length > visibleUploads.length && <p className="mt-2 text-[10px] text-vault-muted">
++        Mostrando los últimos {visibleUploads.length} archivos de la lista.
++      </p>}
+       <p className="mt-2 text-[10px] text-vault-muted">Hasta 2 archivos se envían en paralelo. Los de más de 512 MiB no se guardan en la cola local; mantén esta pestaña abierta hasta que terminen.</p>
+     </section>
+   );
+diff --git a/frontend/src/hooks/useUpload.ts b/frontend/src/hooks/useUpload.ts
+index 4a4a032..85d8114 100644
+--- a/frontend/src/hooks/useUpload.ts
++++ b/frontend/src/hooks/useUpload.ts
+@@ -282,7 +282,7 @@ function invalidateFiles(queryClient: ReturnType<typeof useQueryClient>) {
+ async function runTask(
+   task: PersistedUpload,
+   queryClient: ReturnType<typeof useQueryClient>,
+-  setUpload: (u: { id: string; name: string; progress: number; status: 'uploading' | 'paused' | 'done' | 'error'; error?: string; phase?: 'preparing' | 'sending'; retryAt?: number }) => void,
++  setUpload: (u: { id: string; name: string; progress: number; status: 'uploading' | 'paused' | 'done' | 'error'; error?: string; phase?: 'preparing' | 'sending' | 'finalizing'; retryAt?: number }) => void,
+ ) {
+   if (cancelledBeforeStart.delete(task.id)) return false;
+   if (activeTasks.has(task.id)) return false;
+@@ -411,6 +411,7 @@ async function runTask(
+       if (!task.accountId) throw new Error('No se identificó la cuenta de Google Drive para completar la carga.');
+       setUpload({ id: task.id, name: displayAccount ? `${task.name} → ${displayAccount}` : task.name, progress: lastProgress, status: 'uploading', phase: 'sending' });
+       await uploadDirectFile(task, progress => setProgress(Math.min(99, Math.round(progress * 100) / 100)), signal, reportRetry, clearRetry);
++      setUpload({ id: task.id, name: displayName(), progress: 99, status: 'uploading', phase: 'finalizing' });
+       await completeDirectUpload(task, signal);
+     } else if (task.mode === 'simple') {
+       // A short file-picker/app interruption does not force a restart; send again only if the server confirms no active request.
+@@ -456,6 +457,7 @@ async function runTask(
+         task.state = 'queued';
+         await persistUploadTask(task);
+       }
++      setUpload({ id: task.id, name: displayName(), progress: 99, status: 'uploading', phase: 'finalizing' });
+       await retry(() => api.post(`/uploads/${task.sessionId}/complete`, {}, { signal, timeout: CONTROL_REQUEST_TIMEOUT_MS }), 2, signal, reportRetry, clearRetry);
+     }
+ 
+@@ -574,7 +576,7 @@ export async function cancelUploadTask(id: string): Promise<void> {
+   const upload = useUI.getState().uploads.find(item => item.id === id);
+   const controller = activeControllers.get(id);
+   const sessionId = activeSessions.get(id);
+-  if (!controller && upload?.status === 'uploading') cancelledBeforeStart.add(id);
++  if (!controller && (upload?.status === 'uploading' || upload?.status === 'queued')) cancelledBeforeStart.add(id);
+   controller?.abort();
+   useUI.getState().removeUpload(id);
+   void removeUploadTask(id).catch(() => {});
+@@ -610,41 +612,86 @@ export function useUpload() {
+       : Array.isArray(input) && input.length && 'file' in (input[0] as any)
+         ? input as UploadItem[]
+         : fromFileList(input as FileList | File[]);
+-    const iterable: AsyncIterable<UploadItem> = isAsyncIterable(input)
+-      ? input
+-      : (async function* items() {
+-          for (const item of directItems || []) yield item;
+-        })();
+-    const iterator = iterable[Symbol.asyncIterator]();
+     const target = targetOverride === null
+       ? undefined
+       : targetOverride ?? (useUI.getState().uploadTarget || undefined);
+     const batch = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
++    const createTask = ({ file, dir }: UploadItem): PersistedUpload => {
++      const label = dir ? `${dir}/${file.name}` : file.name;
++      return {
++        id: `${label}-${file.size}-${batch}`,
++        name: label,
++        file,
++        dir,
++        basePath,
++        targetId: target,
++        batch,
++        completedParts: [],
++        state: 'queued',
++        createdAt: Date.now(),
++      };
++    };
++
++    if (directItems) {
++      const tasks = directItems.map(createTask);
++      const outcomes: boolean[] = [];
++      for (const task of tasks) {
++        setUpload({
++          id: task.id,
++          name: task.name,
++          progress: 0,
++          status: 'queued',
++          sizeBytes: task.file.size,
++          batchId: batch,
++          batchScanning: false,
++        });
++      }
++      let cursor = 0;
++      const worker = async () => {
++        while (cursor < tasks.length) {
++          const index = cursor++;
++          const task = tasks[index];
++          try {
++            await persistUploadTask(task);
++          } catch {
++            // Continue this live upload if local storage is unavailable.
++          }
++          outcomes[index] = await runTask(task, queryClient, setUpload);
++        }
++      };
++      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, tasks.length) }, worker));
++      invalidateFiles(queryClient);
++      return outcomes;
++    }
++
++    const iterator = (input as AsyncIterable<UploadItem>)[Symbol.asyncIterator]();
+     const tasks: PersistedUpload[] = [];
+     const outcomes: boolean[] = [];
+     let nextIndex = 0;
++    let discoveryComplete = false;
+     const worker = async () => {
+       while (true) {
+         const next = await iterator.next();
+-        if (next.done) return;
+-        const { file, dir } = next.value;
+-        const label = dir ? `${dir}/${file.name}` : file.name;
+-        const task: PersistedUpload = {
+-          id: `${label}-${file.size}-${batch}`,
+-          name: label,
+-          file,
+-          dir,
+-          basePath,
+-          targetId: target,
+-          batch,
+-          completedParts: [],
+-          state: 'queued',
+-          createdAt: Date.now(),
+-        };
++        if (next.done) {
++          if (!discoveryComplete) {
++            discoveryComplete = true;
++            useUI.getState().updateUploadBatch(batch, false);
++          }
++          return;
++        }
++        const task = createTask(next.value);
+         const index = nextIndex++;
+         tasks.push(task);
+-        // Surface feedback immediately while IndexedDB snapshots a large File.
+-        setUpload({ id: task.id, name: task.name, progress: 0, status: 'uploading', phase: 'preparing' });
++        // Surface discovered files without implying that a streamed folder total is known.
++        setUpload({
++          id: task.id,
++          name: task.name,
++          progress: 0,
++          status: 'queued',
++          sizeBytes: task.file.size,
++          batchId: batch,
++          batchScanning: true,
++        });
+         try {
+           await persistUploadTask(task);
+         } catch {
+@@ -653,7 +700,11 @@ export function useUpload() {
+         outcomes[index] = await runTask(task, queryClient, setUpload);
+       }
+     };
+-    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
++    try {
++      await Promise.all(Array.from({ length: CONCURRENCY }, worker));
++    } finally {
++      if (!discoveryComplete) useUI.getState().updateUploadBatch(batch, false);
++    }
+     invalidateFiles(queryClient);
+     return outcomes;
+   };
+@@ -694,6 +745,9 @@ export function useResumePendingUploads() {
+             status: 'paused',
+             error: task.error || 'Carga pausada. Reanúdala manualmente cuando quieras.',
+             retryAt,
++            sizeBytes: task.file.size,
++            batchId: task.batch,
++            batchScanning: false,
+           });
+           if (retryAt && retryAt > Date.now()) scheduleUploadRetry(task, retryAt, queryClient, setUpload);
+           else if (retryAt && retryAt <= Date.now()) {
+diff --git a/frontend/src/lib/uploadSummary.ts b/frontend/src/lib/uploadSummary.ts
+new file mode 100644
+index 0000000..06664b4
+--- /dev/null
++++ b/frontend/src/lib/uploadSummary.ts
+@@ -0,0 +1,80 @@
++export type UploadSummaryItem = {
++  status: 'queued' | 'uploading' | 'paused' | 'done' | 'error';
++  progress: number;
++  phase?: 'preparing' | 'sending' | 'finalizing';
++  sizeBytes?: number;
++  batchScanning?: boolean;
++};
++
++export function summarizeUploads(items: UploadSummaryItem[]) {
++  const summary = {
++    total: items.length,
++    uploading: 0,
++    queued: 0,
++    paused: 0,
++    done: 0,
++    error: 0,
++    finalizing: 0,
++    scanning: false,
++    remaining: 0,
++    remainingTransferBytes: 0,
++    hasUnknownRemainingSize: false,
++  };
++
++  for (const item of items) {
++    summary.scanning ||= item.batchScanning === true;
++    if (item.status === 'uploading') summary.uploading += 1;
++    else if (item.status === 'queued') summary.queued += 1;
++    else if (item.status === 'paused') summary.paused += 1;
++    else if (item.status === 'done') summary.done += 1;
++    else if (item.status === 'error') summary.error += 1;
++
++    if (item.status === 'uploading' && item.phase === 'finalizing') {
++      summary.finalizing += 1;
++    }
++
++    if (item.status === 'done') continue;
++    summary.remaining += 1;
++
++    if (item.status === 'error' || item.phase === 'finalizing') continue;
++    if (!Number.isFinite(item.sizeBytes) || item.sizeBytes! < 0) {
++      summary.hasUnknownRemainingSize = true;
++      continue;
++    }
++
++    const progress = Math.max(0, Math.min(100, Number(item.progress) || 0));
++    summary.remainingTransferBytes += item.sizeBytes! * (1 - progress / 100);
++  }
++
++  return summary;
++}
++
++export function uploadedBytesSoFar(items: UploadSummaryItem[]): number {
++  return items.reduce((total, item) => {
++    if (!Number.isFinite(item.sizeBytes) || item.sizeBytes! < 0) return total;
++    if (item.status === 'done' || (item.status === 'uploading' && item.phase === 'finalizing')) {
++      return total + item.sizeBytes!;
++    }
++    const progress = Math.max(0, Math.min(100, Number(item.progress) || 0));
++    return total + item.sizeBytes! * progress / 100;
++  }, 0);
++}
++
++export function estimateRemainingSeconds(bytesRemaining: number, bytesPerSecond: number | null): number | null {
++  if (!Number.isFinite(bytesRemaining) || bytesRemaining <= 0) return null;
++  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond === null || bytesPerSecond <= 0) return null;
++  return Math.ceil(bytesRemaining / bytesPerSecond);
++}
++
++export function formatEta(seconds: number): string {
++  const safeSeconds = Math.max(1, Math.ceil(seconds));
++  if (safeSeconds < 60) return `≈ ${safeSeconds} s`;
++  if (safeSeconds < 3600) {
++    const minutes = Math.floor(safeSeconds / 60);
++    const remainder = safeSeconds % 60;
++    return remainder ? `≈ ${minutes} min ${remainder} s` : `≈ ${minutes} min`;
++  }
++  const hours = Math.floor(safeSeconds / 3600);
++  const minutes = Math.floor((safeSeconds % 3600) / 60);
++  return minutes ? `≈ ${hours} h ${minutes} min` : `≈ ${hours} h`;
++}
+\ No newline at end of file
+diff --git a/frontend/src/store/index.ts b/frontend/src/store/index.ts
+index 7db2375..a508c1e 100644
+--- a/frontend/src/store/index.ts
++++ b/frontend/src/store/index.ts
+@@ -1,5 +1,6 @@
+ import {create} from 'zustand';
+ import {detectTvDisplay} from '../lib/displayMode';
+-type Upload={id:string;name:string;progress:number;status:'uploading'|'paused'|'done'|'error';error?:string;phase?:'preparing'|'sending';retryAt?:number};
+-type State={sidebar:boolean;viewer:any|null;uploads:Upload[];toggleSidebar:()=>void;setViewer:(x:any|null)=>void;setUpload:(u:Upload)=>void;clearUploads:()=>void;removeUpload:(id:string)=>void;uploadTarget:string;setUploadTarget:(id:string)=>void};
+-export const useUI=create<State>(set=>({sidebar:typeof window==='undefined'?true:detectTvDisplay()?false:window.innerWidth<768?false:localStorage.getItem('sidebar')!=='0',viewer:null,uploads:[],uploadTarget:(typeof window!=='undefined'&&localStorage.getItem('uploadTarget'))||'',setUploadTarget:id=>{try{localStorage.setItem('uploadTarget',id);}catch{}set({uploadTarget:id});},toggleSidebar:()=>set(s=>{const v=!s.sidebar;try{if(window.innerWidth>=768)localStorage.setItem('sidebar',v?'1':'0');}catch{}return{sidebar:v};}),setViewer:viewer=>set({viewer}),setUpload:u=>set(s=>({uploads:[...s.uploads.filter(x=>x.id!==u.id),u].slice(-100)})),clearUploads:()=>set(s=>({uploads:s.uploads.filter(u=>u.status==='uploading'||u.status==='paused')})),removeUpload:id=>set(s=>({uploads:s.uploads.filter(u=>u.id!==id)}))}));
++type UploadStatus='queued'|'uploading'|'paused'|'done'|'error';
++type Upload={id:string;name:string;progress:number;status:UploadStatus;error?:string;phase?:'preparing'|'sending'|'finalizing';retryAt?:number;sizeBytes?:number;batchId?:string;batchScanning?:boolean};
++type State={sidebar:boolean;viewer:any|null;uploads:Upload[];toggleSidebar:()=>void;setViewer:(x:any|null)=>void;setUpload:(u:Upload)=>void;updateUploadBatch:(batchId:string,batchScanning:boolean)=>void;clearUploads:()=>void;removeUpload:(id:string)=>void;uploadTarget:string;setUploadTarget:(id:string)=>void};
++export const useUI=create<State>(set=>({sidebar:typeof window==='undefined'?true:detectTvDisplay()?false:window.innerWidth<768?false:localStorage.getItem('sidebar')!=='0',viewer:null,uploads:[],uploadTarget:(typeof window!=='undefined'&&localStorage.getItem('uploadTarget'))||'',setUploadTarget:id=>{try{localStorage.setItem('uploadTarget',id);}catch{}set({uploadTarget:id});},toggleSidebar:()=>set(s=>{const v=!s.sidebar;try{if(window.innerWidth>=768)localStorage.setItem('sidebar',v?'1':'0');}catch{}return{sidebar:v};}),setViewer:viewer=>set({viewer}),setUpload:u=>set(s=>{const previous=s.uploads.find(x=>x.id===u.id);const next={...previous,...u};if(!Object.prototype.hasOwnProperty.call(u,'error'))next.error=undefined;if(!Object.prototype.hasOwnProperty.call(u,'retryAt'))next.retryAt=undefined;return{uploads:[...s.uploads.filter(x=>x.id!==u.id),next]};}),updateUploadBatch:(batchId,batchScanning)=>set(s=>({uploads:s.uploads.map(upload=>upload.batchId===batchId?{...upload,batchScanning}:upload)})),clearUploads:()=>set(s=>({uploads:s.uploads.filter(u=>u.status==='uploading'||u.status==='queued'||u.status==='paused')})),removeUpload:id=>set(s=>({uploads:s.uploads.filter(u=>u.id!==id)}))}));
+diff --git a/frontend/tests/uploadSummary.test.ts b/frontend/tests/uploadSummary.test.ts
+new file mode 100644
+index 0000000..bef2ce7
+--- /dev/null
++++ b/frontend/tests/uploadSummary.test.ts
+@@ -0,0 +1,59 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {
++  estimateRemainingSeconds,
++  formatEta,
++  summarizeUploads,
++  uploadedBytesSoFar,
++} from '../src/lib/uploadSummary.js';
++
++test('upload summary counts active, queued, paused, complete, and failed files', () => {
++  const result = summarizeUploads([
++    { status: 'uploading', progress: 50, sizeBytes: 10_000 },
++    { status: 'queued', progress: 0, sizeBytes: 1_000 },
++    { status: 'paused', progress: 25, sizeBytes: 2_000 },
++    { status: 'done', progress: 100, sizeBytes: 500 },
++    { status: 'error', progress: 0, sizeBytes: 100 },
++  ]);
++
++  assert.equal(result.total, 5);
++  assert.equal(result.uploading, 1);
++  assert.equal(result.queued, 1);
++  assert.equal(result.paused, 1);
++  assert.equal(result.done, 1);
++  assert.equal(result.error, 1);
++  assert.equal(result.remaining, 4);
++  assert.equal(result.remainingTransferBytes, 7_500);
++});
++
++test('finalizing files are not given a fabricated transfer ETA', () => {
++  const result = summarizeUploads([
++    { status: 'uploading', phase: 'finalizing', progress: 99, sizeBytes: 10_000 },
++  ]);
++  assert.equal(result.finalizing, 1);
++  assert.equal(result.remainingTransferBytes, 0);
++  assert.equal(estimateRemainingSeconds(result.remainingTransferBytes, 500), null);
++});
++
++test('unknown remaining file sizes suppress ETA', () => {
++  const result = summarizeUploads([
++    { status: 'queued', progress: 0 },
++  ]);
++  assert.equal(result.hasUnknownRemainingSize, true);
++});
++
++test('ETA is calculated only from a positive measured rate', () => {
++  assert.equal(estimateRemainingSeconds(12_000, 3_000), 4);
++  assert.equal(estimateRemainingSeconds(12_000, 0), null);
++  assert.equal(estimateRemainingSeconds(Number.NaN, 1), null);
++  assert.equal(formatEta(1), '≈ 1 s');
++  assert.equal(formatEta(75), '≈ 1 min 15 s');
++});
++
++test('bytes transferred include completed and finalizing files', () => {
++  assert.equal(uploadedBytesSoFar([
++    { status: 'done', progress: 100, sizeBytes: 1_000 },
++    { status: 'uploading', phase: 'finalizing', progress: 99, sizeBytes: 2_000 },
++    { status: 'uploading', phase: 'sending', progress: 50, sizeBytes: 2_000 },
++  ]), 4_000);
++});
+\ No newline at end of file
