@@ -1,0 +1,437 @@
+diff --git a/backend/src/controllers/uploads.ts b/backend/src/controllers/uploads.ts
+index 1a515af..f892a0a 100644
+--- a/backend/src/controllers/uploads.ts
++++ b/backend/src/controllers/uploads.ts
+@@ -54,7 +54,7 @@ type Session = {
+   size: number;
+   path: string;
+   parentId: string | null;
+-  mode: "simple" | "multipart" | "direct" | "sharded";
++  mode: "simple" | "multipart" | "direct" | "direct-multipart" | "sharded";
+   state?: any;
+   parts: Map<number, string>;
+   shards?: StorageShard[];
+@@ -473,7 +473,11 @@ uploadsRouter.post("/init", async (req, res, next) => {
+             batch: x.batch,
+             fixed: !!x.accountId,
+           };
+-          if (s.mode === "multipart" || s.mode === "direct")
++          if (
++            s.mode === "multipart" ||
++            s.mode === "direct" ||
++            s.mode === "direct-multipart"
++          )
+             s.state = await client.begin(
+               name,
+               mime,
+@@ -489,7 +493,7 @@ uploadsRouter.post("/init", async (req, res, next) => {
+               mode: s.mode,
+               partSize: PART,
+               parts:
+-                s.mode === "multipart"
++                s.mode === "multipart" || s.mode === "direct-multipart"
+                   ? Math.max(1, Math.ceil(x.size / PART))
+                   : 1,
+               ...(s.mode === "direct" ? { uploadUrl: s.state?.uri } : {}),
+@@ -587,7 +591,9 @@ uploadsRouter.get("/:id", async (req, res) => {
+     mode: s.mode,
+     partSize: PART,
+     parts:
+-      s.mode === "multipart" || s.mode === "sharded"
++      s.mode === "multipart" ||
++      s.mode === "direct-multipart" ||
++      s.mode === "sharded"
+         ? Math.max(1, Math.ceil(s.size / PART))
+         : 1,
+     completedParts: [...s.parts.keys()],
+@@ -638,7 +644,7 @@ async function finish(req: any, res: any, s: Session, remote: DrimeFile) {
+       where: { id: s.accountId },
+     });
+     if (a) {
+-      if (s.mode === "direct") {
++      if (s.mode === "direct" || s.mode === "direct-multipart") {
+         const { client } = await clientFor(s.accountId);
+         const quota = await client.quota();
+         await accountManager.applyQuota(a.id, quota.totalSpace, quota.usedSpace);
+@@ -746,6 +752,67 @@ uploadsRouter.post("/direct-complete", async (req, res, next) => {
+     next(e);
+   }
+ });
++uploadsRouter.post("/:id/parts/urls", async (req, res, next) => {
++  try {
++    const s = own(req, res);
++    if (!s) return;
++    if (s.mode !== "direct-multipart")
++      return res.status(400).json({ error: "NOT_DIRECT_MULTIPART" });
++    const count = Math.max(1, Math.ceil(s.size / PART));
++    const { parts } = z
++      .object({
++        parts: z.array(z.number().int().positive()).min(1).max(16),
++      })
++      .parse(req.body);
++    if (new Set(parts).size !== parts.length || parts.some((n) => n > count))
++      return res.status(400).json({ error: "BAD_PART" });
++    const { client } = await clientFor(s.accountId);
++    if (!client.signParts)
++      return res.status(400).json({ error: "DIRECT_PART_UPLOAD_UNSUPPORTED" });
++    const signedParts = await client.signParts(s.state, parts);
++    if (
++      signedParts.length !== parts.length ||
++      signedParts.some((part) => !parts.includes(part.partNumber) || !part.url)
++    )
++      throw new Error("INCOMPLETE_SIGNED_PART_URLS");
++    s.created = Date.now();
++    res.json({
++      parts: signedParts.map(({ partNumber, url }) => ({
++        part: partNumber,
++        url,
++        size: Math.min(PART, s.size - (partNumber - 1) * PART),
++      })),
++    });
++  } catch (e) {
++    next(e);
++  }
++});
++uploadsRouter.post("/:id/parts/:n/confirm", async (req, res, next) => {
++  try {
++    const s = own(req, res);
++    if (!s) return;
++    if (s.mode !== "direct-multipart")
++      return res.status(400).json({ error: "NOT_DIRECT_MULTIPART" });
++    const n = Number(req.params.n);
++    const count = Math.max(1, Math.ceil(s.size / PART));
++    if (!Number.isInteger(n) || n < 1 || n > count)
++      return res.status(400).json({ error: "BAD_PART" });
++    const { etag, size } = z
++      .object({
++        etag: z.string().trim().min(1).max(200).refine((value) => !/[\r\n]/.test(value)),
++        size: z.coerce.number().int().positive(),
++      })
++      .parse(req.body);
++    const expected = Math.min(PART, s.size - (n - 1) * PART);
++    if (size !== expected)
++      return res.status(400).json({ error: "BAD_PART_SIZE" });
++    s.parts.set(n, etag);
++    s.created = Date.now();
++    res.json({ ok: true, part: n });
++  } catch (e) {
++    next(e);
++  }
++});
+ uploadsRouter.put(
+   "/:id/simple",
+   raw({ type: () => true, limit: SIMPLE + 1024 }),
+@@ -826,7 +893,11 @@ uploadsRouter.put(
+     try {
+       const s = own(req, res);
+       if (!s) return;
+-      if (s.mode !== "multipart" && s.mode !== "sharded")
++      if (
++        s.mode !== "multipart" &&
++        s.mode !== "direct-multipart" &&
++        s.mode !== "sharded"
++      )
+         return res.status(400).json({ error: "NOT_MULTIPART" });
+       const n = Number(req.params.n);
+       if (!Number.isInteger(n) || n < 1 || n > MAX_PARTS)
+@@ -855,7 +926,7 @@ uploadsRouter.put(
+       const etag = await client.put(s.state, n, body);
+       s.parts.set(n, etag);
+       s.created = Date.now();
+-      res.json({ ok: true, part: n });
++      res.json({ ok: true, part: n, etag });
+     } catch (e) {
+       const s = sessions.get(req.params.id);
+       if (s && isCapacityError(e)) {
+diff --git a/backend/src/services/drimeClient.ts b/backend/src/services/drimeClient.ts
+index 3cc80a6..b9fa81a 100644
+--- a/backend/src/services/drimeClient.ts
++++ b/backend/src/services/drimeClient.ts
+@@ -53,7 +53,9 @@ export class DrimeClient{
+  async move(ids:(string|number)[],destinationId:string|number|null){await this.http.post('/file-entries/move',{entryIds:ids.map(Number),destinationId:destinationId==null?null:Number(destinationId)},{params:{workspaceId:0}});}
+  // ---- Subida multiparte por pasos (el navegador envía cada parte al backend, que la reenvía a S3) ----
+  async mpCreate(name:string,mime:string,size:number,parentId?:string|number|null){const extension=name.includes('.')?name.split('.').pop()!:'';const {data}=await this.http.post('/s3/multipart/create',{filename:name,mime,size,extension,workspaceId:0,parentId:parentId==null?null:Number(parentId)});return{key:String(data.key),uploadId:String(data.uploadId)};}
+- async mpPut(key:string,uploadId:string,partNumber:number,chunk:Buffer){const {data}=await this.http.post('/s3/multipart/batch-sign-part-urls',{key,uploadId,partNumbers:[partNumber]});const url=(data.urls as {partNumber:number;url:string}[]).find(u=>Number(u.partNumber)===partNumber)?.url||data.urls?.[0]?.url;if(!url)throw new Error('NO_SIGNED_URL');
++ async mpSignParts(key:string,uploadId:string,partNumbers:number[]){const {data}=await this.http.post('/s3/multipart/batch-sign-part-urls',{key,uploadId,partNumbers});const urls=(data.urls||[]) as {partNumber:number;url:string}[];const result=partNumbers.map(partNumber=>({partNumber,url:urls.find(u=>Number(u.partNumber)===partNumber)?.url||''}));if(result.some(x=>!x.url))throw new Error('NO_SIGNED_URL');return result;}
++ async mpSignPart(key:string,uploadId:string,partNumber:number){return(await this.mpSignParts(key,uploadId,[partNumber]))[0].url;}
++ async mpPut(key:string,uploadId:string,partNumber:number,chunk:Buffer){const url=await this.mpSignPart(key,uploadId,partNumber);
+   for(let t=0;;t++){try{const r=await axios.put(url,chunk,{headers:{'Content-Type':'application/octet-stream'},maxBodyLength:Infinity,maxContentLength:Infinity,timeout:300000});return String(r.headers.etag);}catch(e){if(t>=3)throw e;await sleep(1000*2**t);}}}
+  async mpFinish(key:string,uploadId:string,parts:{PartNumber:number;ETag:string}[],name:string,mime:string,size:number,parentId?:string|number|null){await this.http.post('/s3/multipart/complete',{key,uploadId,parts:[...parts].sort((a,b)=>a.PartNumber-b.PartNumber)});const extension=name.includes('.')?name.split('.').pop()!:'';const filename=key.split('/').pop();const {data}=await this.http.post('/s3/entries',{filename,size,clientName:name,clientMime:mime,clientExtension:extension,workspaceId:0,parentId:parentId==null?null:Number(parentId)});return normalize(data.fileEntry);}
+  async mpAbort(key:string,uploadId:string){try{await this.http.post('/s3/multipart/abort',{key,uploadId});}catch{}}
+diff --git a/backend/src/services/providerTransferPolicy.ts b/backend/src/services/providerTransferPolicy.ts
+index 14e646f..f8f8d59 100644
+--- a/backend/src/services/providerTransferPolicy.ts
++++ b/backend/src/services/providerTransferPolicy.ts
+@@ -1,15 +1,31 @@
+-export type UploadMode = 'simple' | 'multipart' | 'direct';
++export type UploadMode = 'simple' | 'multipart' | 'direct' | 'direct-multipart';
+ 
+ /**
+- * Only capabilities verified in the current integration are enabled here.
+- * Cross-provider copy is deliberately false until a provider API combination
+- * is implemented and tested; files must never be sent to an unverified route.
++ * Enables only provider-supported transfer paths. Drime's browser multipart
++ * flow uses temporary signed part URLs and falls back to the authenticated
++ * server proxy if browser CORS prevents confirming a part.
+  */
+ export const providerTransferPolicy = {
+-  GDRIVE: { browserResumableUpload: true, providerSideCopy: false },
+-  DRIME: { browserResumableUpload: false, providerSideCopy: false },
+-  PCLOUD: { browserResumableUpload: false, providerSideCopy: false },
+-  MEGA: { browserResumableUpload: false, providerSideCopy: false },
++  GDRIVE: {
++    browserResumableUpload: true,
++    browserMultipartUpload: false,
++    providerSideCopy: false,
++  },
++  DRIME: {
++    browserResumableUpload: false,
++    browserMultipartUpload: true,
++    providerSideCopy: false,
++  },
++  PCLOUD: {
++    browserResumableUpload: false,
++    browserMultipartUpload: false,
++    providerSideCopy: false,
++  },
++  MEGA: {
++    browserResumableUpload: false,
++    browserMultipartUpload: false,
++    providerSideCopy: false,
++  },
+ } as const;
+ 
+ export type SupportedProvider = keyof typeof providerTransferPolicy;
+@@ -23,6 +39,11 @@ export function supportsBrowserResumableUpload(provider: string): boolean {
+     && providerTransferPolicy[provider].browserResumableUpload;
+ }
+ 
++export function supportsBrowserMultipartUpload(provider: string): boolean {
++  return hasProviderPolicy(provider)
++    && providerTransferPolicy[provider].browserMultipartUpload;
++}
++
+ export function selectUploadMode(
+   provider: string,
+   size: number,
+@@ -40,5 +61,8 @@ export function selectUploadMode(
+   if (size >= simpleThreshold && supportsBrowserResumableUpload(provider)) {
+     return 'direct';
+   }
++  if (size >= simpleThreshold && supportsBrowserMultipartUpload(provider)) {
++    return 'direct-multipart';
++  }
+   return size < simpleThreshold ? 'simple' : 'multipart';
+ }
+\ No newline at end of file
+diff --git a/backend/src/services/providers/common.ts b/backend/src/services/providers/common.ts
+index aa28d68..445be43 100644
+--- a/backend/src/services/providers/common.ts
++++ b/backend/src/services/providers/common.ts
+@@ -21,6 +21,8 @@ export interface Driver{
+  begin(name:string,mime:string,size:number,parentId:string|null,uploadId?:string):Promise<UploadState>;
+  put(state:UploadState,n:number,chunk:Buffer):Promise<string>;
+  finish(state:UploadState,parts:{PartNumber:number;ETag:string}[],name:string,mime:string,size:number,parentId:string|null):Promise<DrimeFile>;
++ /** Crea URLs temporales para que el navegador envíe partes al proveedor. */
++ signParts?(state:UploadState,partNumbers:number[]):Promise<{partNumber:number;url:string}[]>;
+  verifyUploadedFile?(uploadId:string,parentId:string|null,size:number,name:string,resultId?:string):Promise<DrimeFile>;
+  directStatus?(state:UploadState):Promise<{offset:number;done:boolean}>;
+  abort(state:UploadState):Promise<void>;
+diff --git a/backend/src/services/providers/drime.ts b/backend/src/services/providers/drime.ts
+index 2a99b15..7dab2dd 100644
+--- a/backend/src/services/providers/drime.ts
++++ b/backend/src/services/providers/drime.ts
+@@ -14,6 +14,7 @@ export class DrimeDriver implements Driver{provider='DRIME';c:DrimeClient;
+  thumbnail(ref:string){return this.c.thumbnail(ref);}
+  uploadSimple(buf:Buffer,name:string,mime:string,parentId?:string|null){return this.c.uploadSimple(buf,name,mime,parentId);}
+  begin(name:string,mime:string,size:number,parentId:string|null){return this.c.mpCreate(name,mime,size,parentId);}
++ signParts(s:{key:string;uploadId:string},parts:number[]){return this.c.mpSignParts(s.key,s.uploadId,parts);}
+  put(s:{key:string;uploadId:string},n:number,chunk:Buffer){return this.c.mpPut(s.key,s.uploadId,n,chunk);}
+  finish(s:{key:string;uploadId:string},parts:{PartNumber:number;ETag:string}[],name:string,mime:string,size:number,parentId:string|null){return this.c.mpFinish(s.key,s.uploadId,parts,name,mime,size,parentId);}
+  abort(s:{key:string;uploadId:string}){return this.c.mpAbort(s.key,s.uploadId);}
+diff --git a/backend/src/services/providers/mega.ts b/backend/src/services/providers/mega.ts
+index 4a096d6..957f43a 100644
+--- a/backend/src/services/providers/mega.ts
++++ b/backend/src/services/providers/mega.ts
+@@ -26,7 +26,7 @@ export class MegaDriver implements Driver{provider='MEGA';
+   data.on('error',(e:any)=>console.error('mega stream',e?.message));return{status:r?206:200,headers,data};}
+  async thumbnail(){return null;}
+  async uploadSimple(buf:Buffer,name:string,mime:string,parentId?:string|null){const s=await this.begin(name,mime,buf.length,parentId||null);if(buf.length)await this.put(s,1,buf);return this.finish(s,[],name,mime,buf.length,parentId||null);}
+- async begin(name:string,_m:string,size:number,parentId:string|null){const st=await this.st();const parent=parentId?await this.node(parentId):st.root;const up=parent.upload({name,size});const s:any={up,err:null,size,written:0};
++ async begin(name:string,_m:string,size:number,parentId:string|null){const st=await this.st();const parent=parentId?await this.node(parentId):st.root;const up=parent.upload({name,size,initialChunkSize:1024*1024,chunkSizeIncrement:1024*1024,maxChunkSize:4*1024*1024,maxConnections:4});const s:any={up,err:null,size,written:0};
+   up.on('error',(e:any)=>{s.err=e;});s.done=up.complete.catch((e:any)=>{s.err=e;return null;});
+   s.w=new SeqWriter(async(_n,b)=>{if(s.err)mapErr(s.err);if(!up.write(b))await new Promise<void>((ok,ko)=>{up.once('drain',ok);up.once('error',ko);});s.written+=b.length;});return s;}
+  async put(s:any,n:number,chunk:Buffer){await s.w.put(n,chunk);return String(n);}
+diff --git a/backend/tests/providerTransferPolicy.test.ts b/backend/tests/providerTransferPolicy.test.ts
+index ebc3c8a..4d67920 100644
+--- a/backend/tests/providerTransferPolicy.test.ts
++++ b/backend/tests/providerTransferPolicy.test.ts
+@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
+ import {
+   providerTransferPolicy,
+   selectUploadMode,
++  supportsBrowserMultipartUpload,
+   supportsBrowserResumableUpload,
+ } from '../src/services/providerTransferPolicy.js';
+ 
+@@ -13,13 +14,17 @@ test('only the verified Google Drive flow is enabled for browser resumable uploa
+   assert.equal(supportsBrowserResumableUpload('DRIME'), false);
+   assert.equal(supportsBrowserResumableUpload('unknown-provider'), false);
+   assert.equal(supportsBrowserResumableUpload('toString'), false);
++  assert.equal(supportsBrowserMultipartUpload('DRIME'), true);
++  assert.equal(supportsBrowserMultipartUpload('MEGA'), false);
++  assert.equal(supportsBrowserMultipartUpload('unknown-provider'), false);
+   assert.equal(providerTransferPolicy.GDRIVE.providerSideCopy, false);
+ });
+ 
+ test('upload mode is selected from provider capability and size', () => {
+   assert.equal(selectUploadMode('GDRIVE', threshold, threshold), 'direct');
+   assert.equal(selectUploadMode('GDRIVE', threshold - 1, threshold), 'simple');
+-  assert.equal(selectUploadMode('DRIME', threshold, threshold), 'multipart');
++  assert.equal(selectUploadMode('DRIME', threshold, threshold), 'direct-multipart');
++  assert.equal(selectUploadMode('MEGA', threshold, threshold), 'multipart');
+   assert.equal(selectUploadMode('MEGA', 0, threshold), 'simple');
+ });
+ 
+diff --git a/frontend/src/hooks/useUpload.ts b/frontend/src/hooks/useUpload.ts
+index c2ffff0..a21d55b 100644
+--- a/frontend/src/hooks/useUpload.ts
++++ b/frontend/src/hooks/useUpload.ts
+@@ -103,6 +103,55 @@ function drivePut(url: string, body: Blob | null, contentRange: string, mime: st
+   });
+ }
+ 
++function providerPartPut(
++  url: string,
++  body: Blob,
++  onProgress?: (loaded: number) => void,
++  signal?: AbortSignal,
++): Promise<string> {
++  return new Promise((resolve, reject) => {
++    const xhr = new XMLHttpRequest();
++    if (signal?.aborted) return reject(new DOMException('Carga cancelada.', 'AbortError'));
++    xhr.open('PUT', url);
++    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
++    xhr.responseType = 'text';
++    xhr.timeout = UPLOAD_REQUEST_TIMEOUT_MS;
++    xhr.withCredentials = false;
++    xhr.upload.onprogress = event => onProgress?.(event.loaded);
++    const cleanup = () => signal?.removeEventListener('abort', onAbort);
++    const onAbort = () => xhr.abort();
++    signal?.addEventListener('abort', onAbort, { once: true });
++    xhr.onload = () => {
++      cleanup();
++      if (xhr.status >= 200 && xhr.status < 300) {
++        const etag = xhr.getResponseHeader('ETag');
++        if (etag) return resolve(etag);
++        const error: any = new Error('El proveedor no expuso el ETag para confirmar la parte.');
++        error.code = 'DIRECT_PART_ETAG_UNAVAILABLE';
++        error.response = { status: xhr.status, data: {} };
++        return reject(error);
++      }
++      const error: any = new Error(`El proveedor rechazó la parte (${xhr.status}).`);
++      error.response = { status: xhr.status, data: { message: xhr.responseText } };
++      reject(error);
++    };
++    xhr.onerror = () => {
++      cleanup();
++      const error: any = new Error('No se pudo leer la respuesta de la carga directa del proveedor.');
++      error.response = { status: 0, data: {} };
++      reject(error);
++    };
++    xhr.ontimeout = () => {
++      cleanup();
++      const error: any = new Error('La carga directa del proveedor agotó el tiempo de espera.');
++      error.response = { status: 0, data: {} };
++      reject(error);
++    };
++    xhr.onabort = () => { cleanup(); reject(new DOMException('Carga cancelada.', 'AbortError')); };
++    xhr.send(body);
++  });
++}
++
+ async function driveOffset(task: PersistedUpload, size: number, fallback: number, signal?: AbortSignal): Promise<number> {
+   if (!task.sessionId) throw new Error('Falta la sesión de Hypercloud para consultar el avance.');
+   try {
+@@ -442,16 +491,62 @@ async function runTask(
+       task.completedParts = [...complete];
+       await persistUploadTask(task);
+       let sentBefore = [...complete].reduce((sum, n) => sum + Math.min(size, Math.max(0, task.file.size - (n - 1) * size)), 0);
++      let directMultipartEnabled = task.mode === 'direct-multipart';
++      const signedPartUrls = new Map<number, string>();
+       setUpload({ id: task.id, name: displayAccount ? `${task.name} → ${displayAccount}` : task.name, progress: lastProgress, status: 'uploading', phase: 'sending' });
+       for (let part = 1; part <= totalParts; part += 1) {
+         if (complete.has(part)) continue;
+         const chunk = task.file.slice((part - 1) * size, Math.min(task.file.size, part * size));
+-        await retry(() => api.put(`/uploads/${task.sessionId}/parts/${part}`, chunk, {
+-          headers: { 'Content-Type': 'application/octet-stream' },
+-          signal,
+-          timeout: UPLOAD_REQUEST_TIMEOUT_MS,
+-          onUploadProgress: event => setProgress(Math.min(99, Math.round(((sentBefore + event.loaded) * 100 / (task.file.size || 1)) * 100) / 100)),
+-        }), 2, signal, reportRetry, clearRetry);
++        let directPartSent = 0;
++        const reportPartProgress = (loaded: number) => {
++          directPartSent = Math.max(directPartSent, Math.min(chunk.size, loaded));
++          setProgress(Math.min(99, Math.round(((sentBefore + directPartSent) * 100 / (task.file.size || 1)) * 100) / 100));
++        };
++        if (directMultipartEnabled) {
++          try {
++            if (!signedPartUrls.has(part)) {
++              const requestedParts = Array.from(
++                { length: Math.min(16, totalParts - part + 1) },
++                (_, offset) => part + offset,
++              ).filter(candidate => !complete.has(candidate));
++              const { data: signed } = await retry(() => api.post(`/uploads/${task.sessionId}/parts/urls`, {
++                parts: requestedParts,
++              }, { signal, timeout: CONTROL_REQUEST_TIMEOUT_MS }), 2, signal, reportRetry, clearRetry);
++              for (const item of signed.parts || []) {
++                const itemPart = Number(item.part);
++                const expectedSize = Math.min(size, Math.max(0, task.file.size - (itemPart - 1) * size));
++                if (!requestedParts.includes(itemPart) || Number(item.size) !== expectedSize || typeof item.url !== 'string') {
++                  throw new Error('El proveedor devolvió una firma de parte inesperada.');
++                }
++                signedPartUrls.set(itemPart, item.url);
++              }
++            }
++            const url = signedPartUrls.get(part);
++            if (!url) throw new Error('El proveedor no devolvió la URL firmada para la parte.');
++            const etag = await providerPartPut(url, chunk, reportPartProgress, signal);
++            await retry(() => api.post(`/uploads/${task.sessionId}/parts/${part}/confirm`, {
++              etag,
++              size: chunk.size,
++            }, { signal, timeout: CONTROL_REQUEST_TIMEOUT_MS }), 2, signal, reportRetry, clearRetry);
++          } catch (directError: any) {
++            if (signal?.aborted) throw directError;
++            directMultipartEnabled = false;
++            signedPartUrls.clear();
++            await retry(() => api.put(`/uploads/${task.sessionId}/parts/${part}`, chunk, {
++              headers: { 'Content-Type': 'application/octet-stream' },
++              signal,
++              timeout: UPLOAD_REQUEST_TIMEOUT_MS,
++              onUploadProgress: event => reportPartProgress(event.loaded),
++            }), 2, signal, reportRetry, clearRetry);
++          }
++        } else {
++          await retry(() => api.put(`/uploads/${task.sessionId}/parts/${part}`, chunk, {
++            headers: { 'Content-Type': 'application/octet-stream' },
++            signal,
++            timeout: UPLOAD_REQUEST_TIMEOUT_MS,
++            onUploadProgress: event => setProgress(Math.min(99, Math.round(((sentBefore + event.loaded) * 100 / (task.file.size || 1)) * 100) / 100)),
++          }), 2, signal, reportRetry, clearRetry);
++        }
+         sentBefore += chunk.size;
+         complete.add(part);
+         task.completedParts = [...complete];
+diff --git a/frontend/src/lib/uploadQueue.ts b/frontend/src/lib/uploadQueue.ts
+index e709e3d..2a4cb88 100644
+--- a/frontend/src/lib/uploadQueue.ts
++++ b/frontend/src/lib/uploadQueue.ts
+@@ -7,7 +7,7 @@ export type PersistedUpload = {
+   targetId?: string;
+   batch: string;
+   sessionId?: string;
+-  mode?: 'simple' | 'multipart' | 'direct' | 'sharded';
++  mode?: 'simple' | 'multipart' | 'direct' | 'direct-multipart' | 'sharded';
+   directUploadUrl?: string;
+   directOffset?: number;
+   accountId?: string;
