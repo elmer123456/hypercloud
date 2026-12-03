@@ -198,19 +198,16 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish latest signed APK to Render
+      - name: Publish latest signed APK as GitHub release asset
         if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git fetch origin "$GITHUB_REF_NAME"
-          git reset --hard "origin/$GITHUB_REF_NAME"
-          cp frontend/android/app/build/outputs/apk/release/app-release.apk Hypercloud.apk
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add Hypercloud.apk
-          if git diff --cached --quiet; then
-            echo 'The latest APK is already published.'
-            exit 0
+          tag='android-apk-latest'
+          apk='frontend/android/app/build/outputs/apk/release/app-release.apk'
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$apk#Hypercloud.apk" --clobber
+          else
+            gh release create "$tag" "$apk#Hypercloud.apk" --title "Hypercloud Android APK (latest)" --notes "Latest signed Android APK generated from main."
           fi
-          git commit -m 'Publish latest signed Hypercloud APK'
-          git push origin "HEAD:${GITHUB_REF_NAME}"
