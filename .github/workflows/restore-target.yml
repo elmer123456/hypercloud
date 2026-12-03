@@ -79,7 +79,7 @@ jobs:
               psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT 1" >/dev/null
               objects="$(psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('\''pg_catalog'\'', '\''information_schema'\'')")"
               if [ "$objects" -ne 0 ]; then
-                echo '::error::The target database is not empty; refusing to modify it.'
+                echo "::error::The target database is not empty; refusing to modify it."
                 exit 1
               fi
               pg_restore --no-owner --no-privileges --no-tablespaces --file=/tmp/restore.sql "/backup/$DUMP_NAME"
