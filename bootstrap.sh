@@ -516,5 +516,5 @@ apply_hypercloud_patch() {
   git -C "$PATCH_ROOT" apply --whitespace=nowarn "$patch_file"
   echo "$patch_name applied successfully"
 }
-apply_hypercloud_patch hypercloud-file-selection-tv.patch removeMany frontend/src/hooks/useFileActions.ts
+apply_hypercloud_patch hypercloud-file-selection-tv.patch/hypercloud-file-selection-tv.patch removeMany frontend/src/hooks/useFileActions.ts
 apply_hypercloud_patch hypercloud-apk-release-link.patch releases/download/android-apk-latest/Hypercloud.apk frontend/src/pages/Landing.tsx
