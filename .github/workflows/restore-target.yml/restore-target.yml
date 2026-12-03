@@ -1,0 +1,87 @@
+name: Restore Hypercloud PostgreSQL to new Render
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Download latest verified backup from private repository
+        env:
+          GH_TOKEN: ${{ secrets.BACKUP_PUBLISH_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo="elmer123456/hypercloud-secure-backups"
+          dir="$RUNNER_TEMP/backup"
+          mkdir -p "$dir"
+          tag="$(gh release view --repo "$repo" --json tagName --jq .tagName)"
+          gh release download "$tag" --repo "$repo" --pattern '*.dump' --pattern '*.sha256' --dir "$dir"
+          mapfile -t dumps < <(find "$dir" -maxdepth 1 -type f -name '*.dump' -printf '%f\n')
+          if [ "${#dumps[@]}" -ne 1 ]; then
+            echo '::error::Expected exactly one PostgreSQL dump in the latest private release.'
+            exit 1
+          fi
+          dump="${dumps[0]}"
+          expected="$(awk '{print $1}' "$dir/$dump.sha256")"
+          actual="$(sha256sum "$dir/$dump" | awk '{print $1}')"
+          if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+            echo '::error::Backup checksum validation failed.'
+            exit 1
+          fi
+          echo "DUMP_NAME=$dump" >> "$GITHUB_ENV"
+          echo "BACKUP_TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Verify compatibility with PostgreSQL 16 before touching Render
+        env:
+          DUMP_NAME: ${{ env.DUMP_NAME }}
+        run: |
+          set -euo pipefail
+          docker network create restore-check
+          cleanup() {
+            docker rm -f restore-check-pg16 >/dev/null 2>&1 || true
+            docker network rm restore-check >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker run -d --name restore-check-pg16 --network restore-check \
+            -e POSTGRES_PASSWORD=restore-check -e POSTGRES_DB=restore_check postgres:16-alpine
+          for attempt in $(seq 1 30); do
+            if docker exec restore-check-pg16 pg_isready -U postgres -d restore_check >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker exec restore-check-pg16 pg_isready -U postgres -d restore_check
+          docker run --rm --network restore-check --env DUMP_NAME --env PGPASSWORD=restore-check \
+            --volume "$RUNNER_TEMP/backup:/backup:ro" postgres:18-alpine sh -euc '
+              pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --no-tablespaces -h restore-check-pg16 -U postgres -d restore_check "/backup/$DUMP_NAME"
+              count="$(psql -h restore-check-pg16 -U postgres -d restore_check -Atc "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('\''pg_catalog'\'', '\''information_schema'\'')")"
+              test "$count" -gt 0
+            '
+
+      - name: Restore to the empty Render PostgreSQL database
+        env:
+          TARGET_DATABASE_URL: ${{ secrets.TARGET_DATABASE_URL }}
+          DUMP_NAME: ${{ env.DUMP_NAME }}
+          BACKUP_TAG: ${{ env.BACKUP_TAG }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TARGET_DATABASE_URL:-}" ]; then
+            echo '::error::GitHub secret TARGET_DATABASE_URL is missing.'
+            exit 1
+          fi
+          docker run --rm --env TARGET_DATABASE_URL --env DUMP_NAME --env BACKUP_TAG \
+            --volume "$RUNNER_TEMP/backup:/backup:ro" postgres:18-alpine sh -euc '
+              psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT 1" >/dev/null
+              objects="$(psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('\''pg_catalog'\'', '\''information_schema'\'') AND n.nspname NOT LIKE '\''pg_toast%'\'' AND c.relkind IN ('\''r'\'', '\''p'\'', '\''v'\'', '\''m'\'', '\''S'\'', '\''f'\'')")"
+              if [ "$objects" -ne 0 ]; then
+                echo '::error::The target database is not empty; refusing to modify it.'
+                exit 1
+              fi
+              pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --no-tablespaces --dbname="$TARGET_DATABASE_URL" "/backup/$DUMP_NAME"
+              restored="$(psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('\''pg_catalog'\'', '\''information_schema'\'')")"
+              test "$restored" -gt 0
+              echo "Restored verified backup $BACKUP_TAG to the new Render database; user tables=$restored." >> "$GITHUB_STEP_SUMMARY"
+            '
