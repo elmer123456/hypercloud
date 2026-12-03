@@ -56,7 +56,9 @@ jobs:
           docker exec restore-check-pg16 pg_isready -U postgres -d restore_check
           docker run --rm --network restore-check --env DUMP_NAME --env PGPASSWORD=restore-check \
             --volume "$RUNNER_TEMP/backup:/backup:ro" postgres:18-alpine sh -euc '
-              pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --no-tablespaces -h restore-check-pg16 -U postgres -d restore_check "/backup/$DUMP_NAME"
+              pg_restore --no-owner --no-privileges --no-tablespaces --file=/tmp/restore.sql "/backup/$DUMP_NAME"
+              sed -i "/^SET transaction_timeout = /d" /tmp/restore.sql
+              psql -h restore-check-pg16 -U postgres -d restore_check -v ON_ERROR_STOP=1 --single-transaction --file=/tmp/restore.sql
               count="$(psql -h restore-check-pg16 -U postgres -d restore_check -Atc "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('\''pg_catalog'\'', '\''information_schema'\'')")"
               test "$count" -gt 0
             '
@@ -80,7 +82,9 @@ jobs:
                 echo '::error::The target database is not empty; refusing to modify it.'
                 exit 1
               fi
-              pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --no-tablespaces --dbname="$TARGET_DATABASE_URL" "/backup/$DUMP_NAME"
+              pg_restore --no-owner --no-privileges --no-tablespaces --file=/tmp/restore.sql "/backup/$DUMP_NAME"
+              sed -i "/^SET transaction_timeout = /d" /tmp/restore.sql
+              psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction --file=/tmp/restore.sql
               restored="$(psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('\''pg_catalog'\'', '\''information_schema'\'')")"
               test "$restored" -gt 0
               echo "Restored verified backup $BACKUP_TAG to the new Render database; user tables=$restored." >> "$GITHUB_STEP_SUMMARY"
