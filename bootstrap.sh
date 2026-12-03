@@ -496,3 +496,25 @@ if [ -f hypercloud-file-selection-tv.patch ]; then
   git apply --whitespace=nowarn hypercloud-file-selection-tv.patch
   echo "File multi-selection and TV-only navigation applied"
 fi
+
+# Apply persistent Hypercloud patches from the repository root. bootstrap.sh may be invoked from a nested build directory.
+PATCH_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+apply_hypercloud_patch() {
+  local patch_name="$1"
+  local marker="$2"
+  local marker_file="$3"
+  local patch_file="$PATCH_ROOT/$patch_name"
+  if [ ! -f "$patch_file" ]; then
+    echo "Required Hypercloud patch missing: $patch_file" >&2
+    return 1
+  fi
+  if grep -qF "$marker" "$PATCH_ROOT/$marker_file"; then
+    echo "$patch_name already applied"
+    return 0
+  fi
+  git -C "$PATCH_ROOT" apply --check --whitespace=nowarn "$patch_file"
+  git -C "$PATCH_ROOT" apply --whitespace=nowarn "$patch_file"
+  echo "$patch_name applied successfully"
+}
+apply_hypercloud_patch hypercloud-file-selection-tv.patch removeMany frontend/src/hooks/useFileActions.ts
+apply_hypercloud_patch hypercloud-apk-release-link.patch releases/download/android-apk-latest/Hypercloud.apk frontend/src/pages/Landing.tsx
