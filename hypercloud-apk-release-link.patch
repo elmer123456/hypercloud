@@ -1,0 +1,10 @@
+diff --git a/frontend/src/pages/Landing.tsx b/frontend/src/pages/Landing.tsx
+--- a/frontend/src/pages/Landing.tsx
++++ b/frontend/src/pages/Landing.tsx
+@@ -98,5 +98,5 @@ export function LandingPage() {
+               <Link to="/login" className="landing-secondary-action inline-flex min-h-12 items-center justify-center rounded-xl px-5 py-3 font-semibold">
+                 Ya tengo cuenta
+               </Link>
+-              <a href="/Hypercloud.apk" className="landing-secondary-action inline-flex min-h-12 items-center justify-center gap-2 rounded-xl px-5 py-3 font-semibold">
++              <a href="https://github.com/elmer123456/hypercloud/releases/download/android-apk-latest/Hypercloud.apk" className="landing-secondary-action inline-flex min-h-12 items-center justify-center gap-2 rounded-xl px-5 py-3 font-semibold">
+                 <Download size={17} aria-hidden="true" /> Descargar APK Android
