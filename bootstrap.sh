@@ -490,4 +490,9 @@ if [ -f hypercloud-direct-provider-uploads.patch ]; then
   git apply --whitespace=nowarn hypercloud-direct-provider-uploads.patch
   echo "Direct Drime uploads and MEGA chunk tuning applied"
 fi
-      
+# Apply shared drag/multi-select controls and TV-only navigation buttons.
+if [ -f hypercloud-file-selection-tv.patch ]; then
+  git apply --check --whitespace=nowarn hypercloud-file-selection-tv.patch
+  git apply --whitespace=nowarn hypercloud-file-selection-tv.patch
+  echo "File multi-selection and TV-only navigation applied"
+fi
