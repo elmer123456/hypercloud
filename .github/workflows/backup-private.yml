@@ -1,0 +1,88 @@
+name: Hypercloud PostgreSQL private backup
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hypercloud-private-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Dump and validate PostgreSQL
+        env:
+          DATABASE_URL: ${{ secrets.RENDER_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DATABASE_URL:-}" ]; then
+            echo '::error::GitHub secret RENDER_DATABASE_URL is missing.'
+            exit 1
+          fi
+          stamp="$(date -u +'%Y%m%dT%H%M%SZ')"
+          name="hypercloud-db-${stamp}.dump"
+          tag="hypercloud-db-${stamp}"
+          dump="$RUNNER_TEMP/$name"
+          echo "BACKUP_TAG=$tag" >> "$GITHUB_ENV"
+          echo "DUMP_NAME=$name" >> "$GITHUB_ENV"
+          echo "DUMP_PATH=$dump" >> "$GITHUB_ENV"
+          docker run --rm --user 0 \
+            --env DATABASE_URL \
+            --env DUMP_NAME="$name" \
+            --volume "$RUNNER_TEMP:/backup" \
+            postgres:18-alpine \
+            sh -euc 'pg_dump --dbname="$DATABASE_URL" --format=custom --compress=9 --no-owner --no-privileges --no-tablespaces --file="/backup/$DUMP_NAME"; pg_restore --list "/backup/$DUMP_NAME" >/dev/null'
+          sha256sum "$dump" > "$dump.sha256"
+
+      - name: Verify restore in disposable PostgreSQL
+        env:
+          DUMP_NAME: ${{ env.DUMP_NAME }}
+        run: |
+          set -euo pipefail
+          docker run --rm --user 0 \
+            --env DUMP_NAME \
+            --volume "$RUNNER_TEMP:/backup" \
+            postgres:18-alpine \
+            sh -euc '
+              mkdir -p /tmp/pgdata
+              chown postgres:postgres /tmp/pgdata
+              su postgres -s /bin/sh -c "initdb -D /tmp/pgdata --auth=trust"
+              su postgres -s /bin/sh -c "pg_ctl -D /tmp/pgdata -o \"-h 127.0.0.1 -p 55432\" -w start"
+              trap "su postgres -s /bin/sh -c \"pg_ctl -D /tmp/pgdata -m fast -w stop\"" EXIT
+              createdb -h 127.0.0.1 -p 55432 -U postgres restore_check
+              pg_restore --exit-on-error --no-owner --no-privileges --no-tablespaces -h 127.0.0.1 -p 55432 -U postgres -d restore_check "/backup/$DUMP_NAME"
+              count="$(psql -h 127.0.0.1 -p 55432 -U postgres -d restore_check -Atc "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('\''pg_catalog'\'', '\''information_schema'\'')")"
+              test "$count" -gt 0
+            '
+
+      - name: Publish backup to private GitHub repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_BACKUP_TOKEN }}
+          BACKUP_TAG: ${{ env.BACKUP_TAG }}
+          DUMP_NAME: ${{ env.DUMP_NAME }}
+          DUMP_PATH: ${{ env.DUMP_PATH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo '::error::GitHub secret GITHUB_BACKUP_TOKEN is missing.'
+            exit 1
+          fi
+          repo="elmer123456/hypercloud-secure-backups"
+          gh release create "$BACKUP_TAG" "$DUMP_PATH" "$DUMP_PATH.sha256" \
+            --repo "$repo" --target main \
+            --title "Verified Hypercloud database backup $BACKUP_TAG" \
+            --notes "Custom-format PostgreSQL dump; restored successfully in a disposable PostgreSQL instance before upload. Keep this repository private."
+          assets="$(gh release view "$BACKUP_TAG" --repo "$repo" --json assets --jq '[.assets[].name] | .[]')"
+          printf '%s\n' "$assets" | grep -Fx "$DUMP_NAME"
+          printf '%s\n' "$assets" | grep -Fx "$DUMP_NAME.sha256"
+          echo "Verified backup $BACKUP_TAG is stored in the private repository." >> "$GITHUB_STEP_SUMMARY"
