@@ -67,14 +67,14 @@ jobs:
 
       - name: Publish backup to private GitHub repository
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_BACKUP_TOKEN }}
+          GH_TOKEN: ${{ secrets.BACKUP_PUBLISH_TOKEN }}
           BACKUP_TAG: ${{ env.BACKUP_TAG }}
           DUMP_NAME: ${{ env.DUMP_NAME }}
           DUMP_PATH: ${{ env.DUMP_PATH }}
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
-            echo '::error::GitHub secret GITHUB_BACKUP_TOKEN is missing.'
+            echo '::error::GitHub secret BACKUP_PUBLISH_TOKEN is missing.'
             exit 1
           fi
           repo="elmer123456/hypercloud-secure-backups"
