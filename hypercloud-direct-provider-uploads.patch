@@ -249,19 +249,6 @@ index 2a99b15..7dab2dd 100644
   put(s:{key:string;uploadId:string},n:number,chunk:Buffer){return this.c.mpPut(s.key,s.uploadId,n,chunk);}
   finish(s:{key:string;uploadId:string},parts:{PartNumber:number;ETag:string}[],name:string,mime:string,size:number,parentId:string|null){return this.c.mpFinish(s.key,s.uploadId,parts,name,mime,size,parentId);}
   abort(s:{key:string;uploadId:string}){return this.c.mpAbort(s.key,s.uploadId);}
-diff --git a/backend/src/services/providers/mega.ts b/backend/src/services/providers/mega.ts
-index 4a096d6..957f43a 100644
---- a/backend/src/services/providers/mega.ts
-+++ b/backend/src/services/providers/mega.ts
-@@ -26,7 +26,7 @@ export class MegaDriver implements Driver{provider='MEGA';
-   data.on('error',(e:any)=>console.error('mega stream',e?.message));return{status:r?206:200,headers,data};}
-  async thumbnail(){return null;}
-  async uploadSimple(buf:Buffer,name:string,mime:string,parentId?:string|null){const s=await this.begin(name,mime,buf.length,parentId||null);if(buf.length)await this.put(s,1,buf);return this.finish(s,[],name,mime,buf.length,parentId||null);}
-- async begin(name:string,_m:string,size:number,parentId:string|null){const st=await this.st();const parent=parentId?await this.node(parentId):st.root;const up=parent.upload({name,size});const s:any={up,err:null,size,written:0};
-+ async begin(name:string,_m:string,size:number,parentId:string|null){const st=await this.st();const parent=parentId?await this.node(parentId):st.root;const up=parent.upload({name,size,initialChunkSize:1024*1024,chunkSizeIncrement:1024*1024,maxChunkSize:4*1024*1024,maxConnections:4});const s:any={up,err:null,size,written:0};
-   up.on('error',(e:any)=>{s.err=e;});s.done=up.complete.catch((e:any)=>{s.err=e;return null;});
-   s.w=new SeqWriter(async(_n,b)=>{if(s.err)mapErr(s.err);if(!up.write(b))await new Promise<void>((ok,ko)=>{up.once('drain',ok);up.once('error',ko);});s.written+=b.length;});return s;}
-  async put(s:any,n:number,chunk:Buffer){await s.w.put(n,chunk);return String(n);}
 diff --git a/backend/tests/providerTransferPolicy.test.ts b/backend/tests/providerTransferPolicy.test.ts
 index ebc3c8a..4d67920 100644
 --- a/backend/tests/providerTransferPolicy.test.ts
