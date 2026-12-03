@@ -77,7 +77,7 @@ jobs:
           docker run --rm --env TARGET_DATABASE_URL --env DUMP_NAME --env BACKUP_TAG \
             --volume "$RUNNER_TEMP/backup:/backup:ro" postgres:18-alpine sh -euc '
               psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT 1" >/dev/null
-              objects="$(psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('\''pg_catalog'\'', '\''information_schema'\'') AND n.nspname NOT LIKE '\''pg_toast%'\'' AND c.relkind IN ('\''r'\'', '\''p'\'', '\''v'\'', '\''m'\'', '\''S'\'', '\''f'\'')")"
+              objects="$(psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('\''pg_catalog'\'', '\''information_schema'\'')")"
               if [ "$objects" -ne 0 ]; then
                 echo '::error::The target database is not empty; refusing to modify it.'
                 exit 1
