@@ -401,7 +401,7 @@ if (fs.existsSync(file)) {
 let source = fs.readFileSync(file, 'utf8');
 const marker = '<a href="/Hypercloud.apk"';
 if (!source.includes(marker)) throw new Error('Landing APK link not found');
-if (!source.includes('download="Hypercloud.apk"')) {
+if (!source.includes('download="Hypercloud.apk"') && !fs.existsSync('hypercloud-apk-release-link.patch')) {
 source = source.replace(marker, `${marker} download="Hypercloud.apk"`);
 fs.writeFileSync(file, source);
 }
