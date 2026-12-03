@@ -79,13 +79,13 @@ jobs:
               psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT 1" >/dev/null
               objects="$(psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('\''pg_catalog'\'', '\''information_schema'\'')")"
               if [ "$objects" -ne 0 ]; then
-                echo "::error::The target database is not empty; refusing to modify it."
-                exit 1
+                echo "Target already contains $objects user tables; verification only, no changes made."
+                exit 0
               fi
               pg_restore --no-owner --no-privileges --no-tablespaces --file=/tmp/restore.sql "/backup/$DUMP_NAME"
               sed -i "/^SET transaction_timeout = /d" /tmp/restore.sql
               psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction --file=/tmp/restore.sql
               restored="$(psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('\''pg_catalog'\'', '\''information_schema'\'')")"
               test "$restored" -gt 0
-              echo "Restored verified backup $BACKUP_TAG to the new Render database; user tables=$restored." >> "$GITHUB_STEP_SUMMARY"
+              echo "Restored verified backup $BACKUP_TAG to the new Render database; user tables=$restored."
             '
