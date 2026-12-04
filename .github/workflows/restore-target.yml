@@ -155,3 +155,31 @@ jobs:
               test "$restored" -gt 0
               echo "Restored verified backup $BACKUP_TAG to the new Render database; user tables=$restored."
             '
+      - name: Compare user identity overlap (aggregate only, read-only)
+        env:
+          SOURCE_DATABASE_URL: ${{ secrets.RENDER_DATABASE_URL }}
+          TARGET_DATABASE_URL: ${{ secrets.TARGET_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          docker run --rm -i \
+            --env SOURCE_DATABASE_URL \
+            --env TARGET_DATABASE_URL \
+            postgres:18-alpine sh -eu -s <<'CONTAINER'
+          cleanup() { rm -f /tmp/source.ids /tmp/target.ids /tmp/source.emails /tmp/target.emails /tmp/source.credentials /tmp/target.credentials; }
+          trap cleanup EXIT
+          for side in source target; do
+            if [ "$side" = source ]; then url="$SOURCE_DATABASE_URL"; else url="$TARGET_DATABASE_URL"; fi
+            psql "$url" -X -At -v ON_ERROR_STOP=1 -c 'SELECT id::text FROM public."User" ORDER BY id' > "/tmp/${side}.ids"
+            psql "$url" -X -At -v ON_ERROR_STOP=1 -c 'SELECT lower(btrim(email)) FROM public."User" WHERE email IS NOT NULL ORDER BY 1' > "/tmp/${side}.emails"
+            psql "$url" -X -At -v ON_ERROR_STOP=1 -c 'SELECT lower(btrim(email)) || chr(9) || coalesce("passwordHash", chr(1)) FROM public."User" WHERE email IS NOT NULL ORDER BY 1' > "/tmp/${side}.credentials"
+          done
+          for file in /tmp/source.ids /tmp/target.ids /tmp/source.emails /tmp/target.emails /tmp/source.credentials /tmp/target.credentials; do sort -u "$file" -o "$file"; done
+          printf 'Distinct source user IDs: '; wc -l < /tmp/source.ids
+          printf 'Distinct target user IDs: '; wc -l < /tmp/target.ids
+          printf 'User IDs present in both: '; comm -12 /tmp/source.ids /tmp/target.ids | wc -l
+          printf 'Email identities present in both: '; comm -12 /tmp/source.emails /tmp/target.emails | wc -l
+          printf 'Email identities only in source: '; comm -23 /tmp/source.emails /tmp/target.emails | wc -l
+          printf 'Email identities only in target: '; comm -13 /tmp/source.emails /tmp/target.emails | wc -l
+          printf 'Matching email and password-hash pairs: '; comm -12 /tmp/source.credentials /tmp/target.credentials | wc -l
+          echo 'No email addresses, user IDs, password hashes, or database rows are printed.'
+          CONTAINER
