@@ -146,6 +146,8 @@ jobs:
           node <<'NODE'
           const fs = require('node:fs');
           const bundle = JSON.parse(process.env.HYPERCLOUD_ANDROID_SIGNING_BUNDLE);
+          console.log("::add-mask::" + bundle.storePassword);
+          console.log("::add-mask::" + bundle.keyPassword);
           const keyStorePath = `${process.env.RUNNER_TEMP}/hypercloud-release.jks`;
           fs.writeFileSync(keyStorePath, Buffer.from(bundle.keystoreBase64, 'base64'), { mode: 0o600 });
           const envLines = [
