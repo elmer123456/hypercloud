@@ -112,6 +112,10 @@ jobs:
             cat /tmp/diff.txt
             echo 'No row contents or credentials were printed; this audit made no database changes.'
           fi
+          echo 'Source relevant columns (names and types only):'
+          psql "$SOURCE_DATABASE_URL" -X -At -F '|' -v ON_ERROR_STOP=1 -c "SELECT table_name || '|' || column_name || '|' || data_type FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('User','DrimeAccount','VaultSettings','AdminUser') ORDER BY table_name, ordinal_position"
+          echo 'Target relevant columns (names and types only):'
+          psql "$TARGET_DATABASE_URL" -X -At -F '|' -v ON_ERROR_STOP=1 -c "SELECT table_name || '|' || column_name || '|' || data_type FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('User','DrimeAccount','VaultSettings','AdminUser') ORDER BY table_name, ordinal_position"
           CONTAINER
 
       - name: Require explicit restore confirmation
