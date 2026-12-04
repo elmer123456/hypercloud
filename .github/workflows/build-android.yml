@@ -80,7 +80,7 @@ jobs:
       - name: Build bundled app assets
         run: npm run build -w frontend
         env:
-          VITE_API_URL: https://drime-multi-vault-api.onrender.com/api
+          VITE_API_URL: https://hypercloud-api-migration.onrender.com/api
 
 
 
