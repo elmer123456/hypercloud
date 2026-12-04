@@ -219,3 +219,81 @@
          }
          state.queue = state.queue.filter(item => item !== operation);
          synced += 1;
+diff --git a/frontend/src/pages/Login.tsx b/frontend/src/pages/Login.tsx
+--- a/frontend/src/pages/Login.tsx
++++ b/frontend/src/pages/Login.tsx
+@@ -5,6 +5,49 @@
+ import { clearFastReadCache } from '../lib/fastReadCache';
+ import { BrandMark } from '../components/BrandMark';
+ 
++
++const API_HEALTH_URL = new URL(
++  '/health',
++  import.meta.env.VITE_API_URL || 'http://localhost:4000/api',
++).toString();
++
++// Render free instances can take about a minute to wake. Wait for the API's
++// real health response before sending credentials; never retry the login POST.
++async function waitForApiStartup() {
++  const deadline = Date.now() + 120_000;
++  let attempt = 0;
++
++  while (Date.now() < deadline) {
++    const remaining = deadline - Date.now();
++    const controller = new AbortController();
++    const timeout = window.setTimeout(() => controller.abort(), Math.min(20_000, remaining));
++    let response: Response | null = null;
++
++    try {
++      response = await fetch(API_HEALTH_URL, { cache: 'no-store', signal: controller.signal });
++    } catch {
++      // A sleeping Render service may temporarily close the connection.
++    } finally {
++      window.clearTimeout(timeout);
++    }
++
++    if (response?.ok) {
++      const health = await response.json().catch(() => null);
++      if (health?.ok === true) return;
++    } else if (response && response.status < 500 && response.status !== 408 && response.status !== 429) {
++      throw new Error('No se pudo comprobar que el servidor de Hypercloud esté listo.');
++    }
++
++    const timeLeft = deadline - Date.now();
++    if (timeLeft <= 0) break;
++    const delay = Math.min(1_000 * (2 ** Math.min(attempt, 3)), 8_000, timeLeft);
++    await new Promise(resolve => window.setTimeout(resolve, delay));
++    attempt += 1;
++  }
++
++  throw new Error('El servidor de Hypercloud está tardando demasiado en despertar. Inténtalo de nuevo en un momento.');
++}
++
+ export function Login() {
+   const nav = useNavigate();
+   const location = useLocation();
+@@ -32,6 +75,7 @@
+     setBusy(true);
+     setError('');
+     try {
++      await waitForApiStartup();
+       const { data } = await api.post(`/auth/${register ? 'register' : 'login'}`, {
+         email: email.trim(),
+         password,
+@@ -67,6 +111,7 @@
+     setBusy(true);
+     setError('');
+     try {
++      await waitForApiStartup();
+       const { data } = await api.post('/auth/login/verify-mfa', {
+         challengeId: mfaChallenge.id,
+         deviceId: deviceId(),
+@@ -132,7 +177,7 @@
+           disabled={busy}
+           className="mt-3 w-full rounded-xl bg-vault-primary p-3 font-bold text-black disabled:opacity-50"
+         >
+-          {busy ? 'Un momento…' : register ? 'Crear cuenta' : 'Entrar'}
++          {busy ? 'Conectando…' : register ? 'Crear cuenta' : 'Entrar'}
+         </button>}
+         {!mfaChallenge && <button
+           type="button"
