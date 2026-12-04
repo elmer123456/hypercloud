@@ -2,6 +2,19 @@ name: Restore Hypercloud PostgreSQL to new Render
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Audit is read-only; restore requires explicit confirmation."
+        type: choice
+        options:
+          - audit
+          - restore
+        default: audit
+        required: true
+      confirm_restore:
+        description: "Type RESTORE only after reviewing the audit."
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -63,7 +76,56 @@ jobs:
               test "$count" -gt 0
             '
 
+      - name: Compare source and target row counts (read-only)
+        env:
+          SOURCE_DATABASE_URL: ${{ secrets.RENDER_DATABASE_URL }}
+          TARGET_DATABASE_URL: ${{ secrets.TARGET_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SOURCE_DATABASE_URL:-}" ] || [ -z "${TARGET_DATABASE_URL:-}" ]; then
+            echo '::error::Source or target database secret is missing.'
+            exit 1
+          fi
+          docker run --rm -i \
+            --env SOURCE_DATABASE_URL \
+            --env TARGET_DATABASE_URL \
+            postgres:18-alpine sh -eu -s <<'CONTAINER'
+          cat > /tmp/counts.sql <<'SQL'
+          SELECT format('SELECT %L, count(*) FROM %I.%I;', schemaname || '.' || tablename, schemaname, tablename)
+          FROM pg_catalog.pg_tables
+          WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+          ORDER BY schemaname, tablename
+          \gexec
+          SQL
+          echo 'Source database:'
+          psql "$SOURCE_DATABASE_URL" -X -At -v ON_ERROR_STOP=1 -c "SELECT current_database() || ' | PostgreSQL ' || current_setting('server_version')"
+          psql "$SOURCE_DATABASE_URL" -X -At -F '|' -v ON_ERROR_STOP=1 -f /tmp/counts.sql > /tmp/source.tsv
+          echo 'Target database:'
+          psql "$TARGET_DATABASE_URL" -X -At -v ON_ERROR_STOP=1 -c "SELECT current_database() || ' | PostgreSQL ' || current_setting('server_version')"
+          psql "$TARGET_DATABASE_URL" -X -At -F '|' -v ON_ERROR_STOP=1 -f /tmp/counts.sql > /tmp/target.tsv
+          echo 'Differences by table (table|source_rows|target_rows):'
+          sort /tmp/source.tsv > /tmp/source.sorted
+          sort /tmp/target.tsv > /tmp/target.sorted
+          if diff -u /tmp/source.sorted /tmp/target.sorted > /tmp/diff.txt; then
+            echo 'No table row-count differences found.'
+          else
+            cat /tmp/diff.txt
+            echo 'No row contents or credentials were printed; this audit made no database changes.'
+          fi
+          CONTAINER
+
+      - name: Require explicit restore confirmation
+        if: ${{ inputs.mode == 'restore' }}
+        env:
+          CONFIRM_RESTORE: ${{ inputs.confirm_restore }}
+        run: |
+          if [ "${CONFIRM_RESTORE:-}" != "RESTORE" ]; then
+            echo '::error::Restore requires confirm_restore=RESTORE after reviewing the audit.'
+            exit 1
+          fi
+
       - name: Restore to the empty Render PostgreSQL database
+        if: ${{ inputs.mode == 'restore' }}
         env:
           TARGET_DATABASE_URL: ${{ secrets.TARGET_DATABASE_URL }}
           DUMP_NAME: ${{ env.DUMP_NAME }}
