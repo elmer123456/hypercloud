@@ -91,7 +91,7 @@ jobs:
             --env TARGET_DATABASE_URL \
             postgres:18-alpine sh -eu -s <<'CONTAINER'
           cat > /tmp/counts.sql <<'SQL'
-          SELECT format('SELECT %L, count(*) FROM %I.%I;', schemaname || '.' || tablename, schemaname, tablename)
+          SELECT format('SELECT %L, count(*)::text, md5(coalesce(string_agg(md5(to_jsonb(t)::text), chr(10) ORDER BY md5(to_jsonb(t)::text)), chr(1))) FROM %I.%I AS t;', schemaname || '.' || tablename, schemaname, tablename)
           FROM pg_catalog.pg_tables
           WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
           ORDER BY schemaname, tablename
@@ -103,7 +103,7 @@ jobs:
           echo 'Target database:'
           psql "$TARGET_DATABASE_URL" -X -At -v ON_ERROR_STOP=1 -c "SELECT current_database() || ' | PostgreSQL ' || current_setting('server_version')"
           psql "$TARGET_DATABASE_URL" -X -At -F '|' -v ON_ERROR_STOP=1 -f /tmp/counts.sql > /tmp/target.tsv
-          echo 'Differences by table (table|source_rows|target_rows):'
+          echo 'Differences by table (counts and opaque row fingerprints; no row data):'
           sort /tmp/source.tsv > /tmp/source.sorted
           sort /tmp/target.tsv > /tmp/target.sorted
           if diff -u /tmp/source.sorted /tmp/target.sorted > /tmp/diff.txt; then
